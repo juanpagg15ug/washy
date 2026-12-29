@@ -4,8 +4,6 @@
 // Estos datos simulan un ecosistema ya vivo para poder probar la interfaz
 // sin tener que esperar días reales para ver los cambios de estado.
 
-import { v4 as uuidv4 } from 'uuid';
-
 // 1. USUARIOS (Para probar Handoff y Multiusuario)
 export const mockUsers = [
   { id: 'user-1', name: 'Propietario', householdId: 'house-a', createdAt: new Date() },
