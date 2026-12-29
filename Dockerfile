@@ -1,5 +1,5 @@
 # Etapa 1: Instalar dependencias y compilar la PWA (Expo Web)
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 RUN corepack enable && corepack prepare pnpm@11.4.0 --activate
 
@@ -17,7 +17,7 @@ COPY . .
 RUN pnpm --filter washy-ui run build
 
 # Etapa 2: Runtime Node (API privada + PostgreSQL + Google OAuth + PWA estática)
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 
 RUN corepack enable && corepack prepare pnpm@11.4.0 --activate
 
