@@ -1,3 +1,7 @@
+> **[ARCHIVADO · 2026-12-29]** Documento histórico superado por [docs/BACKLOG.md](../BACKLOG.md) y [docs/backlog/HISTORIAL_ENTREGAS_COMPLETADAS.md](../backlog/HISTORIAL_ENTREGAS_COMPLETADAS.md). No usar como fuente de instrucciones activas.
+
+---
+
 # Washy - Tune-Ins Pendientes de la Fase 2 🎛️
 
 La **Fase 2** construyó el "Cerebro" de Washy: las reglas anti-avoidance, los límites WIP, el semáforo del clima y el motor de reconciliación. Aunque la lógica base funciona y cumple su propósito, existen tres afinaciones (*tune-ins*) críticas de diseño y arquitectura que deben abordarse en iteraciones futuras para llevar el producto a nivel *premium*.

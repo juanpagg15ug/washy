@@ -1,3 +1,7 @@
+> **[ARCHIVADO · 2026-12-29]** Documento histórico superado por [docs/BACKLOG.md](../BACKLOG.md) y [docs/backlog/HISTORIAL_ENTREGAS_COMPLETADAS.md](../backlog/HISTORIAL_ENTREGAS_COMPLETADAS.md). No usar como fuente de instrucciones activas.
+
+---
+
 # Washy - Handoff 3 (Phase 3 Complete) 🚀
 
 ## 1. Lo que logramos en esta sesión

@@ -7,6 +7,12 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+*.db
+
 node_modules
 dist
 dist-ssr

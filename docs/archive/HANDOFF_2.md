@@ -1,3 +1,7 @@
+> **[ARCHIVADO · 2026-12-29]** Documento histórico superado por [docs/BACKLOG.md](../BACKLOG.md) y [docs/backlog/HISTORIAL_ENTREGAS_COMPLETADAS.md](../backlog/HISTORIAL_ENTREGAS_COMPLETADAS.md). No usar como fuente de instrucciones activas.
+
+---
+
 # Washy: Project Handoff Document v2 (Fase Móvil & Omnicanal)
 **Proyecto:** Local-First ADHD Laundry Ritual OS
 **Estado Actual:** Transición de prototipo web (Vite) a aplicación omnicanal (Expo Router) completada.

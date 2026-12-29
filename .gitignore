@@ -2,7 +2,10 @@ node_modules/
 .expo/
 *.db
 .env
+.env.*
+!.env.example
 .DS_Store
 dist/
 web-build/
 coverage/
+apps orga.txt

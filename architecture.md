@@ -3,9 +3,9 @@
 Basado en el marco de diseño (ADHD Laundry Ritual OS), este documento define las reglas inquebrantables de arquitectura técnica, modelo de datos y UX para Washy.
 
 ## 1. Principios Fundamentales (El Contrato UX)
-- **Local-First:** La app escribe/lee de una base de datos local (ej. SQLite, WatermelonDB) para garantizar latencia cero y funcionamiento offline.
+- **Estrategia de Persistencia (PostgreSQL en Railway + API privada):** Toda persistencia se realiza en PostgreSQL (`packages/washy-core/src/db/schema.ts` con Drizzle ORM `pg-core`) accedido exclusivamente desde el servidor privado `packages/washy-api` (Google OAuth 2.0 PKCE + cookie `HttpOnly` firmada HMAC-SHA256 + allowlist `ALLOWED_GOOGLE_EMAILS`). El cliente `packages/washy-ui` se comunica únicamente vía `/api/*` (`src/shared/lib/api.ts`), sin tokens de base de datos en el bundle (`BL-SEC-002` resuelto).
 - **La App como Prótesis (No como Mascota):** La app asume la carga cognitiva (timers). Solo interrumpe al usuario cuando hay riesgo de fuga en el flujo.
-- **Backlog Invisible:** Para evitar el Efecto Zeigarnik, el listado de pendientes está oculto. Solo se muestra la Tanda Activa (Límite WIP = 1).
+- **Backlog Invisible:** Para evitar el Efecto Zeigarnik, el listado completo de pendientes está oculto. Solo se muestran las tandas activas bajo el límite **WIP = 2** (1 ranura física de lavadora + 1 ranura de tendedero/cuarto), alineado con [decisiones_diseno_ux.md](decisiones_diseno_ux.md) y `washy-core/src/rules/wip.ts`.
 - **Cierre sin Culpa (Elastic Habits):** El guardado ofrece 3 niveles equivalentes (Mini, Plus, Elite) que cierran el ciclo exitosamente.
 - **Filosofía Patric Richardson (Laundry Evangelist):** 
   - El enemigo es la *fricción*, no el color. Agrupamos por peso (Heavy/Armor vs Light/Soft).

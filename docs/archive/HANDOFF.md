@@ -1,3 +1,7 @@
+> **[ARCHIVADO · 2026-12-29]** Documento histórico superado por [docs/BACKLOG.md](../BACKLOG.md) y [docs/backlog/HISTORIAL_ENTREGAS_COMPLETADAS.md](../backlog/HISTORIAL_ENTREGAS_COMPLETADAS.md). No usar como fuente de instrucciones activas.
+
+---
+
 # Washy: Project Handoff Document
 **Project:** Local-First ADHD Laundry Ritual OS
 **Mission:** A laundry management app designed specifically for neurodivergent brains (ADHD). It acts as an external executive function prosthetic, prioritizing zero cognitive load, elimination of guilt (Zeigarnik effect), and physical reality anchoring.
