@@ -97,6 +97,19 @@ export async function enableWebPushOnDevice(): Promise<{
   return { endpoint: sub.endpoint, subscribedCount: res.subscribedCount };
 }
 
+export async function hashEndpoint(endpoint: string): Promise<string | null> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+  try {
+    const encoded = new TextEncoder().encode(endpoint);
+    const digest = await crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return null;
+  }
+}
+
 export async function disableWebPushOnDevice(): Promise<{ subscribedCount: number }> {
   if (!isWebPushSupported()) {
     return { subscribedCount: 0 };

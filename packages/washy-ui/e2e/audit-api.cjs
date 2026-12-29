@@ -49,6 +49,9 @@ async function installAuditApi(page, options = {}) {
   const state = {
     batches: initialBatches,
     batchCategories: [],
+    pushDevices: Array.isArray(options.initialPushDevices)
+      ? options.initialPushDevices.map((d) => ({ ...d }))
+      : [],
     settings: {
       userId: 'qa-user',
       defaultWasherMins: 30,
@@ -233,6 +236,52 @@ async function installAuditApi(page, options = {}) {
     if (method === 'POST' && pathname === '/api/push/test') {
       await route.fulfill({ status: 200, json: { sent: 1, failed: 0, pruned: 0 } });
       return;
+    }
+
+    if (method === 'GET' && pathname === '/api/push/devices') {
+      await route.fulfill({
+        status: 200,
+        json: { configured: Boolean(options.pushConfigured), devices: state.pushDevices },
+      });
+      return;
+    }
+
+    const pushDeviceTestMatch = pathname.match(/^\/api\/push\/devices\/([^/]+)\/test$/);
+    if (method === 'POST' && pushDeviceTestMatch && pushDeviceTestMatch[1]) {
+      const id = decodeURIComponent(pushDeviceTestMatch[1]);
+      const found = state.pushDevices.find((d) => d.id === id);
+      if (!found) {
+        await route.fulfill({ status: 404, json: { error: 'NOT_FOUND' } });
+        return;
+      }
+      await route.fulfill({ status: 200, json: { ok: true, sent: 1, failed: 0, pruned: 0 } });
+      return;
+    }
+
+    const pushDeviceMatch = pathname.match(/^\/api\/push\/devices\/([^/]+)$/);
+    if (pushDeviceMatch && pushDeviceMatch[1]) {
+      const id = decodeURIComponent(pushDeviceMatch[1]);
+      const found = state.pushDevices.find((d) => d.id === id);
+      if (!found) {
+        await route.fulfill({ status: 404, json: { error: 'NOT_FOUND' } });
+        return;
+      }
+      if (method === 'PATCH') {
+        const body = req.postDataJSON() ?? {};
+        if (body.deviceLabel === null) found.deviceLabel = null;
+        else if (typeof body.deviceLabel === 'string') {
+          const trimmed = body.deviceLabel.trim().slice(0, 60);
+          found.deviceLabel = trimmed || null;
+        }
+        if (typeof body.enabled === 'boolean') found.enabled = body.enabled;
+        await route.fulfill({ status: 200, json: { device: found } });
+        return;
+      }
+      if (method === 'DELETE') {
+        state.pushDevices = state.pushDevices.filter((d) => d.id !== id);
+        await route.fulfill({ status: 200, json: { ok: true } });
+        return;
+      }
     }
 
     if (method === 'GET' && pathname === '/api/settings') {

@@ -240,3 +240,43 @@ export function unsubscribePush(endpoint: string): Promise<{ ok: boolean; subscr
 export function sendTestPush(): Promise<{ sent: number; failed: number; pruned: number }> {
   return apiFetch('/api/push/test', { method: 'POST' });
 }
+
+export interface WashyPushDevice {
+  id: string;
+  deviceLabel: string | null;
+  defaultLabel: string;
+  kind: 'phone' | 'tablet' | 'desktop';
+  os: string;
+  browser: string;
+  endpointHash: string;
+  enabled: boolean;
+  createdAt: string | null;
+  lastUsedAt: string | null;
+}
+
+export function fetchPushDevices(): Promise<{
+  configured: boolean;
+  devices: WashyPushDevice[];
+}> {
+  return apiFetch('/api/push/devices');
+}
+
+export function updatePushDevice(
+  id: string,
+  patch: { deviceLabel?: string | null; enabled?: boolean }
+): Promise<{ device: WashyPushDevice }> {
+  return apiFetch(`/api/push/devices/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function testPushDevice(
+  id: string
+): Promise<{ ok: boolean; sent: number; failed: number; pruned: number }> {
+  return apiFetch(`/api/push/devices/${encodeURIComponent(id)}/test`, { method: 'POST' });
+}
+
+export function deletePushDevice(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/push/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}

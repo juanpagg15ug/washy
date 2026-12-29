@@ -117,13 +117,21 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
         ? state.pushSubscriptions.filter((s) => s.userId === userId)
         : [...state.pushSubscriptions];
     },
-    async upsertPushSubscription({ userId, endpoint, p256dh, auth, userAgent }) {
+    async getPushSubscriptionById(id, userId) {
+      const found = state.pushSubscriptions.find(
+        (s) => s.id === id && (!userId || s.userId === userId)
+      );
+      return found ?? null;
+    },
+    async upsertPushSubscription({ userId, endpoint, p256dh, auth, userAgent, deviceLabel, enabled }) {
       const existing = state.pushSubscriptions.find((s) => s.endpoint === endpoint);
       if (existing) {
         existing.userId = userId;
         existing.p256dh = p256dh;
         existing.auth = auth;
         existing.userAgent = userAgent;
+        if (deviceLabel !== undefined) existing.deviceLabel = deviceLabel;
+        if (enabled !== undefined) existing.enabled = enabled;
         return existing;
       }
       const created: PushSubscriptionRecord = {
@@ -133,16 +141,39 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
         p256dh,
         auth,
         userAgent,
+        deviceLabel: deviceLabel ?? null,
+        enabled: enabled ?? true,
+        createdAt: new Date(),
+        lastUsedAt: null,
       };
       state.pushSubscriptions.push(created);
       return created;
+    },
+    async updatePushSubscription({ id, userId, deviceLabel, enabled }) {
+      const found = state.pushSubscriptions.find(
+        (s) => s.id === id && (!userId || s.userId === userId)
+      );
+      if (!found) return null;
+      if (deviceLabel !== undefined) found.deviceLabel = deviceLabel;
+      if (enabled !== undefined) found.enabled = enabled;
+      return found;
     },
     async deletePushSubscription(endpoint, userId) {
       state.pushSubscriptions = state.pushSubscriptions.filter(
         (s) => !(s.endpoint === endpoint && (!userId || s.userId === userId))
       );
     },
-    async touchPushSubscription() {},
+    async deletePushSubscriptionById(id, userId) {
+      const before = state.pushSubscriptions.length;
+      state.pushSubscriptions = state.pushSubscriptions.filter(
+        (s) => !(s.id === id && (!userId || s.userId === userId))
+      );
+      return state.pushSubscriptions.length < before;
+    },
+    async touchPushSubscription(endpoint) {
+      const found = state.pushSubscriptions.find((s) => s.endpoint === endpoint);
+      if (found) found.lastUsedAt = new Date();
+    },
   };
 
   return { store, state };
@@ -415,6 +446,105 @@ describe('washy-api HTTP integration tests', () => {
       });
       expect(del.status).toBe(200);
       expect(await del.json()).toEqual({ ok: true, subscribedCount: 0 });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('soporta múltiples dispositivos estilo Google Devices (listar, renombrar, pausar, probar uno y quitar)', async () => {
+    const srv = await startTestServer({ authRequired: false, staticDir, withPush: true });
+    try {
+      await fetch(`${srv.baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
+        },
+        body: JSON.stringify({ endpoint: 'https://push.example/pixel', keys: { p256dh: 'kp', auth: 'ap' } }),
+      });
+      await fetch(`${srv.baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+        },
+        body: JSON.stringify({ endpoint: 'https://push.example/pc', keys: { p256dh: 'kw', auth: 'aw' } }),
+      });
+
+      const listRes = await (await fetch(`${srv.baseUrl}/api/push/devices`)).json();
+      expect(listRes.configured).toBe(true);
+      expect(listRes.devices.length).toBe(2);
+      const pixel = listRes.devices.find((d: { kind: string }) => d.kind === 'phone');
+      const pc = listRes.devices.find((d: { kind: string }) => d.kind === 'desktop');
+      expect(pixel.defaultLabel).toBe('Android · Chrome');
+      expect(pc.defaultLabel).toBe('Windows · Chrome');
+      expect(pixel.endpointHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(pixel.p256dh).toBeUndefined();
+      expect(pixel.auth).toBeUndefined();
+      expect(pixel.endpoint).toBeUndefined();
+
+      // Renombrar y pausar PC
+      const patchRes = await fetch(`${srv.baseUrl}/api/push/devices/${pc.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceLabel: '  PC casa  ', enabled: false }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patched = (await patchRes.json()).device;
+      expect(patched.deviceLabel).toBe('PC casa');
+      expect(patched.enabled).toBe(false);
+
+      // Re-suscribir el mismo endpoint conserva nombre y pausa
+      await fetch(`${srv.baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: 'https://push.example/pc', keys: { p256dh: 'kw2', auth: 'aw2' } }),
+      });
+      const afterResub = await (await fetch(`${srv.baseUrl}/api/push/devices`)).json();
+      const pcAfter = afterResub.devices.find((d: { id: string }) => d.id === pc.id);
+      expect(pcAfter.deviceLabel).toBe('PC casa');
+      expect(pcAfter.enabled).toBe(false);
+
+      // POST /api/push/test omite el dispositivo pausado
+      srv.state.sentPushes.length = 0;
+      const testAll = await (await fetch(`${srv.baseUrl}/api/push/test`, { method: 'POST' })).json();
+      expect(testAll).toEqual({ sent: 1, failed: 0, pruned: 0 });
+      expect(srv.state.sentPushes.map((p) => p.endpoint)).toEqual(['https://push.example/pixel']);
+
+      // POST /api/reconcile también omite el dispositivo pausado
+      srv.state.sentPushes.length = 0;
+      await fetch(`${srv.baseUrl}/api/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: 'WASHING',
+          metadata: { expectedMachineFinishAt: Date.now() - 60 * 60 * 1000 },
+        }),
+      });
+      await fetch(`${srv.baseUrl}/api/reconcile`, { method: 'POST' });
+      expect(srv.state.sentPushes.map((p) => p.endpoint)).toEqual(['https://push.example/pixel']);
+
+      // POST /api/push/devices/:id/test prueba SOLO el dispositivo elegido (incluso pausado)
+      srv.state.sentPushes.length = 0;
+      const testOne = await (
+        await fetch(`${srv.baseUrl}/api/push/devices/${pc.id}/test`, { method: 'POST' })
+      ).json();
+      expect(testOne).toEqual({ ok: true, sent: 1, failed: 0, pruned: 0 });
+      expect(srv.state.sentPushes.map((p) => p.endpoint)).toEqual(['https://push.example/pc']);
+      expect(srv.state.sentPushes[0]?.payload.body).toContain('PC casa');
+
+      // DELETE remoto
+      const delRes = await fetch(`${srv.baseUrl}/api/push/devices/${pc.id}`, { method: 'DELETE' });
+      expect(delRes.status).toBe(200);
+      const afterDel = await (await fetch(`${srv.baseUrl}/api/push/devices`)).json();
+      expect(afterDel.devices.length).toBe(1);
+
+      const missingPatch = await fetch(`${srv.baseUrl}/api/push/devices/non-existent`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(missingPatch.status).toBe(404);
     } finally {
       await srv.close();
     }

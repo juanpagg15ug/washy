@@ -5,6 +5,7 @@ import path from 'node:path';
 import { runMigrations } from 'washy-core/src/db/migrate';
 import { DEFAULT_LOCAL_USER_ID, runSeed } from 'washy-core/src/db/seed';
 import { getNextBatchNumber } from 'washy-core/src/rules/batchNumber';
+import { parseDeviceSummary } from 'washy-core/src/rules/deviceLabel';
 import type { NaggingProfile } from 'washy-core/src/rules/nagging';
 import {
   countActiveWip,
@@ -133,6 +134,39 @@ async function readJsonBody<T = Record<string, unknown>>(req: http.IncomingMessa
   return JSON.parse(raw) as T;
 }
 
+function hashEndpoint(endpoint: string): string {
+  return crypto.createHash('sha256').update(endpoint).digest('hex');
+}
+
+function serializePushDevice(sub: {
+  id: string;
+  endpoint: string;
+  userAgent: string | null;
+  deviceLabel: string | null;
+  enabled: boolean;
+  createdAt?: Date | string | null;
+  lastUsedAt?: Date | string | null;
+}) {
+  const summary = parseDeviceSummary(sub.userAgent);
+  const toIso = (val: Date | string | null | undefined): string | null => {
+    if (!val) return null;
+    if (val instanceof Date) return val.toISOString();
+    return typeof val === 'string' ? val : null;
+  };
+  return {
+    id: sub.id,
+    deviceLabel: sub.deviceLabel ?? null,
+    defaultLabel: summary.defaultLabel,
+    kind: summary.kind,
+    os: summary.os,
+    browser: summary.browser,
+    endpointHash: hashEndpoint(sub.endpoint),
+    enabled: sub.enabled !== false,
+    createdAt: toIso(sub.createdAt),
+    lastUsedAt: toIso(sub.lastUsedAt),
+  };
+}
+
 async function dispatchPushToUser(
   store: WashyStore,
   pushDispatcher: PushDispatcher,
@@ -142,7 +176,8 @@ async function dispatchPushToUser(
   if (!pushDispatcher.isConfigured()) {
     return { sent: 0, failed: 0, pruned: 0 };
   }
-  const subs = await store.listPushSubscriptions(userId);
+  const allSubs = await store.listPushSubscriptions(userId);
+  const subs = allSubs.filter((s) => s.enabled !== false);
   let sent = 0;
   let failed = 0;
   let pruned = 0;
@@ -716,18 +751,109 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
           return;
         }
         const subs = await store.listPushSubscriptions(user.id);
-        if (subs.length === 0) {
+        const activeSubs = subs.filter((s) => s.enabled !== false);
+        if (activeSubs.length === 0) {
           sendJson(res, 400, { error: 'NO_SUBSCRIPTIONS' });
           return;
         }
         const result = await dispatchPushToUser(store, pushDispatcher, user.id, {
           title: 'Washy · Aviso de prueba',
-          body: 'Las notificaciones en este dispositivo están funcionando correctamente.',
+          body: 'Las notificaciones en tus dispositivos activos están funcionando correctamente.',
           url: '/settings',
           tag: 'washy-test',
         });
         sendJson(res, 200, result);
         return;
+      }
+
+      if (method === 'GET' && pathname === '/api/push/devices') {
+        const subs = await store.listPushSubscriptions(user.id);
+        sendJson(res, 200, {
+          configured: pushDispatcher.isConfigured(),
+          devices: subs.map((s) => serializePushDevice(s)),
+        });
+        return;
+      }
+
+      const deviceTestMatch = pathname.match(/^\/api\/push\/devices\/([^/]+)\/test$/);
+      if (method === 'POST' && deviceTestMatch && deviceTestMatch[1]) {
+        if (!pushDispatcher.isConfigured()) {
+          sendJson(res, 503, { error: 'PUSH_NOT_CONFIGURED' });
+          return;
+        }
+        const deviceId = decodeURIComponent(deviceTestMatch[1]);
+        const sub = await store.getPushSubscriptionById(deviceId, user.id);
+        if (!sub) {
+          sendJson(res, 404, { error: 'NOT_FOUND' });
+          return;
+        }
+        const summary = parseDeviceSummary(sub.userAgent);
+        const label = sub.deviceLabel || summary.defaultLabel;
+        const result = await pushDispatcher.send(sub, {
+          title: 'Washy · Prueba de sonido',
+          body: `Este aviso llegó correctamente a ${label}.`,
+          url: '/settings',
+          tag: `washy-test-${sub.id}`,
+        });
+        if (result.ok) {
+          await store.touchPushSubscription(sub.endpoint);
+          sendJson(res, 200, { ok: true, sent: 1, failed: 0, pruned: 0 });
+        } else if (result.gone) {
+          await store.deletePushSubscription(sub.endpoint, user.id);
+          sendJson(res, 200, { ok: false, sent: 0, failed: 0, pruned: 1 });
+        } else {
+          sendJson(res, 200, { ok: false, sent: 0, failed: 1, pruned: 0 });
+        }
+        return;
+      }
+
+      const deviceMatch = pathname.match(/^\/api\/push\/devices\/([^/]+)$/);
+      if (deviceMatch && deviceMatch[1]) {
+        const deviceId = decodeURIComponent(deviceMatch[1]);
+
+        if (method === 'PATCH') {
+          let body: { deviceLabel?: string | null; enabled?: boolean };
+          try {
+            body = await readJsonBody(req);
+          } catch {
+            sendJson(res, 400, { error: 'INVALID_JSON' });
+            return;
+          }
+
+          let nextLabel: string | null | undefined = undefined;
+          if (body.deviceLabel === null) {
+            nextLabel = null;
+          } else if (typeof body.deviceLabel === 'string') {
+            const trimmed = body.deviceLabel.trim().slice(0, 60);
+            nextLabel = trimmed.length > 0 ? trimmed : null;
+          }
+
+          const nextEnabled =
+            typeof body.enabled === 'boolean' ? body.enabled : undefined;
+
+          const updated = await store.updatePushSubscription({
+            id: deviceId,
+            userId: user.id,
+            deviceLabel: nextLabel,
+            enabled: nextEnabled,
+          });
+          if (!updated) {
+            sendJson(res, 404, { error: 'NOT_FOUND' });
+            return;
+          }
+          sendJson(res, 200, { device: serializePushDevice(updated) });
+          return;
+        }
+
+        if (method === 'DELETE') {
+          const deleted = await store.deletePushSubscriptionById(deviceId, user.id);
+          if (!deleted) {
+            sendJson(res, 404, { error: 'NOT_FOUND' });
+            return;
+          }
+          sendJson(res, 200, { ok: true });
+          return;
+        }
       }
 
       // ---- Dominio principal ----

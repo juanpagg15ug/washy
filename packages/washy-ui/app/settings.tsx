@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import {
   Bell,
@@ -11,10 +11,14 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Pencil,
   Send,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Sun,
+  Tablet,
+  Trash2,
 } from 'lucide-react';
 import {
   CategoryCard,
@@ -22,19 +26,26 @@ import {
   InlineNotice,
   PhysicalButton,
   RitualScreenShell,
+  StatusPill,
 } from '../src/components/ui';
 import { useAuth } from '../src/shared/auth/AuthProvider';
 import {
+  deletePushDevice,
+  fetchPushDevices,
   fetchPushPublicKey,
   fetchSettings,
   saveSettings,
   sendTestPush,
+  testPushDevice,
+  updatePushDevice,
+  type WashyPushDevice,
 } from '../src/shared/lib/api';
 import {
   disableWebPushOnDevice,
   enableWebPushOnDevice,
   getCurrentWebPushEndpoint,
   getWebNotificationPermission,
+  hashEndpoint,
   isWebPushSupported,
 } from '../src/shared/lib/push';
 import { formatNaggingProfileLabel } from '../src/shared/lib/plainLanguage';
@@ -42,6 +53,22 @@ import { useTheme } from '../src/shared/theme/ThemeProvider';
 import { iconTokens, layout, radius, spacing, typography, type ThemeMode } from '../src/shared/theme/tokens';
 
 type ReminderProfile = 'SOFT' | 'MEDIUM' | 'HARD';
+
+function formatDeviceLastSeen(iso: string | null): string {
+  if (!iso) return 'Sin avisos aún';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return 'Sin avisos aún';
+  try {
+    return `Último aviso: ${date.toLocaleString('es-MX', {
+      day: 'numeric',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`;
+  } catch {
+    return 'Aviso reciente';
+  }
+}
 
 export default function SettingsScreen() {
   const router = useRouter();
@@ -57,25 +84,37 @@ export default function SettingsScreen() {
   const [defaultWasherMins, setDefaultWasherMins] = useState<number>(30);
 
   const [pushConfigured, setPushConfigured] = useState(false);
-  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushDevices, setPushDevices] = useState<WashyPushDevice[]>([]);
+  const [currentEndpointHash, setCurrentEndpointHash] = useState<string | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
+  const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
+  const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
+  const [editingDeviceName, setEditingDeviceName] = useState('');
   const [pushNotice, setPushNotice] = useState<{
     tone: 'success' | 'warning' | 'error' | 'info';
     message: string;
   } | null>(null);
   const pushSupported = isWebPushSupported();
 
+  const currentDeviceRegistered = Boolean(
+    currentEndpointHash && pushDevices.some((d) => d.endpointHash === currentEndpointHash)
+  );
+  const enabledDevicesCount = pushDevices.filter((d) => d.enabled).length;
+
   const refreshPushState = useCallback(async () => {
     try {
-      const [keyInfo, endpoint] = await Promise.all([
+      const [keyInfo, devicesRes, endpoint] = await Promise.all([
         fetchPushPublicKey(),
+        fetchPushDevices().catch(() => ({ configured: false, devices: [] as WashyPushDevice[] })),
         getCurrentWebPushEndpoint(),
       ]);
-      setPushConfigured(Boolean(keyInfo.configured));
-      setPushSubscribed(Boolean(endpoint));
+      setPushConfigured(Boolean(keyInfo.configured || devicesRes.configured));
+      setPushDevices(devicesRes.devices ?? []);
+      setCurrentEndpointHash(endpoint ? await hashEndpoint(endpoint) : null);
     } catch {
       setPushConfigured(false);
-      setPushSubscribed(false);
+      setPushDevices([]);
+      setCurrentEndpointHash(null);
     }
   }, []);
 
@@ -110,10 +149,10 @@ export default function SettingsScreen() {
     setPushNotice(null);
     try {
       await enableWebPushOnDevice();
-      setPushSubscribed(true);
+      await refreshPushState();
       setPushNotice({
         tone: 'success',
-        message: 'Avisos activados en este dispositivo. Puedes enviar una prueba ahora.',
+        message: 'Avisos activados en este dispositivo. Puedes probarlo ahora.',
       });
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
@@ -143,27 +182,7 @@ export default function SettingsScreen() {
     }
   };
 
-  const handleDisablePush = async () => {
-    setPushBusy(true);
-    setPushNotice(null);
-    try {
-      await disableWebPushOnDevice();
-      setPushSubscribed(false);
-      setPushNotice({
-        tone: 'success',
-        message: 'Avisos desactivados en este dispositivo.',
-      });
-    } catch {
-      setPushNotice({
-        tone: 'error',
-        message: 'No pudimos desactivar los avisos. Intenta de nuevo.',
-      });
-    } finally {
-      setPushBusy(false);
-    }
-  };
-
-  const handleTestPush = async () => {
+  const handleTestAllPush = async () => {
     setPushBusy(true);
     setPushNotice(null);
     try {
@@ -171,12 +190,13 @@ export default function SettingsScreen() {
       if (res.sent > 0) {
         setPushNotice({
           tone: 'success',
-          message: 'Aviso de prueba enviado. Revisa la barra de notificaciones.',
+          message: `Aviso de prueba enviado a ${res.sent} ${res.sent === 1 ? 'dispositivo activo' : 'dispositivos activos'}.`,
         });
+        await refreshPushState();
       } else {
         setPushNotice({
           tone: 'warning',
-          message: 'No se pudo entregar el aviso de prueba. Intenta volver a activarlos.',
+          message: 'No se pudo entregar el aviso de prueba. Verifica que haya al menos un dispositivo activo.',
         });
         await refreshPushState();
       }
@@ -187,6 +207,122 @@ export default function SettingsScreen() {
       });
     } finally {
       setPushBusy(false);
+    }
+  };
+
+  const handleTestSingleDevice = async (device: WashyPushDevice) => {
+    setBusyDeviceId(device.id);
+    setPushNotice(null);
+    const label = device.deviceLabel || device.defaultLabel;
+    try {
+      const res = await testPushDevice(device.id);
+      if (res.sent > 0) {
+        setPushNotice({
+          tone: 'success',
+          message: `Prueba enviada a ${label}.`,
+        });
+      } else if (res.pruned > 0) {
+        setPushNotice({
+          tone: 'warning',
+          message: `${label} ya no estaba disponible y se quitó de tu lista.`,
+        });
+      } else {
+        setPushNotice({
+          tone: 'warning',
+          message: `No se pudo entregar el aviso a ${label}.`,
+        });
+      }
+      await refreshPushState();
+    } catch {
+      setPushNotice({
+        tone: 'error',
+        message: `No pudimos probar ${label}. Intenta de nuevo.`,
+      });
+    } finally {
+      setBusyDeviceId(null);
+    }
+  };
+
+  const handleToggleDeviceEnabled = async (device: WashyPushDevice) => {
+    setBusyDeviceId(device.id);
+    setPushNotice(null);
+    const nextEnabled = !device.enabled;
+    const label = device.deviceLabel || device.defaultLabel;
+    try {
+      await updatePushDevice(device.id, { enabled: nextEnabled });
+      await refreshPushState();
+      setPushNotice({
+        tone: 'success',
+        message: nextEnabled
+          ? `Avisos reanudados en ${label}.`
+          : `Avisos pausados en ${label}.`,
+      });
+    } catch {
+      setPushNotice({
+        tone: 'error',
+        message: `No pudimos actualizar ${label}. Intenta de nuevo.`,
+      });
+    } finally {
+      setBusyDeviceId(null);
+    }
+  };
+
+  const handleStartRenameDevice = (device: WashyPushDevice) => {
+    setEditingDeviceId(device.id);
+    setEditingDeviceName(device.deviceLabel ?? device.defaultLabel);
+  };
+
+  const handleSaveRenameDevice = async (device: WashyPushDevice) => {
+    setBusyDeviceId(device.id);
+    setPushNotice(null);
+    const trimmed = editingDeviceName.trim().slice(0, 60);
+    try {
+      await updatePushDevice(device.id, { deviceLabel: trimmed || null });
+      setEditingDeviceId(null);
+      setEditingDeviceName('');
+      await refreshPushState();
+      setPushNotice({
+        tone: 'success',
+        message: trimmed
+          ? `Nombre actualizado a ${trimmed}.`
+          : 'Se restauró el nombre automático del dispositivo.',
+      });
+    } catch {
+      setPushNotice({
+        tone: 'error',
+        message: 'No pudimos guardar el nombre del dispositivo.',
+      });
+    } finally {
+      setBusyDeviceId(null);
+    }
+  };
+
+  const handleRemoveDevice = async (device: WashyPushDevice) => {
+    setBusyDeviceId(device.id);
+    setPushNotice(null);
+    const isCurrent = Boolean(currentEndpointHash && device.endpointHash === currentEndpointHash);
+    const label = device.deviceLabel || device.defaultLabel;
+    try {
+      await deletePushDevice(device.id);
+      if (isCurrent) {
+        await disableWebPushOnDevice().catch(() => {});
+      }
+      if (editingDeviceId === device.id) {
+        setEditingDeviceId(null);
+        setEditingDeviceName('');
+      }
+      await refreshPushState();
+      setPushNotice({
+        tone: 'success',
+        message: `${label} se quitó de tus dispositivos.`,
+      });
+    } catch {
+      setPushNotice({
+        tone: 'error',
+        message: `No pudimos quitar ${label}. Intenta de nuevo.`,
+      });
+    } finally {
+      setBusyDeviceId(null);
     }
   };
 
@@ -415,85 +551,318 @@ export default function SettingsScreen() {
             onPress={handleSave}
           />
 
-          {/* Sección 4 · Avisos en este dispositivo */}
+          {/* Sección 4 · Tus dispositivos */}
           <View style={styles.section}>
             <Text style={[typography.section, { color: colors.ink }]} accessibilityRole="header">
-              Avisos en este dispositivo
+              Tus dispositivos
             </Text>
-            <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
-              <View style={styles.boxHeader}>
-                {pushSubscribed ? (
-                  <Bell size={iconTokens.md} color={colors.accent} strokeWidth={iconTokens.strokeWidth} />
-                ) : (
+            <Text style={[typography.body, { color: colors.muted }]}>
+              Administra dónde recibes avisos de Washy, envía pruebas o pausa un equipo sin quitarlo.
+            </Text>
+
+            {pushNotice ? (
+              <InlineNotice
+                tone={pushNotice.tone}
+                message={pushNotice.message}
+                onDismiss={() => setPushNotice(null)}
+              />
+            ) : null}
+
+            {!pushSupported ? (
+              <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
+                <View style={styles.boxHeader}>
                   <BellOff size={iconTokens.md} color={colors.muted} strokeWidth={iconTokens.strokeWidth} />
-                )}
-                <Text style={[typography.label, { color: colors.ink }]}>
-                  {pushSubscribed ? 'Avisos activos aquí' : 'Avisos sin activar aquí'}
+                  <Text style={[typography.label, { color: colors.ink }]}>Navegador no compatible</Text>
+                </View>
+                <Text style={[typography.body, { color: colors.muted }]}>
+                  Este navegador no admite avisos con la pestaña cerrada. Puedes seguir gestionando tus otros dispositivos abajo.
                 </Text>
               </View>
-              <Text style={[typography.body, { color: colors.muted }]}>
-                {!pushSupported
-                  ? 'Este navegador no admite avisos con la pestaña cerrada.'
-                  : !pushConfigured
-                    ? 'Aún falta configurar los avisos en el servidor.'
-                    : getWebNotificationPermission() === 'denied'
-                      ? 'Los avisos están bloqueados por el navegador. Permítelos en la configuración del sitio.'
-                      : 'Recibe recordatorios en Android o Windows incluso con la pestaña cerrada.'}
-              </Text>
-
-              {pushNotice ? (
-                <InlineNotice
-                  tone={pushNotice.tone}
-                  message={pushNotice.message}
-                  onDismiss={() => setPushNotice(null)}
+            ) : !pushConfigured ? (
+              <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
+                <View style={styles.boxHeader}>
+                  <BellOff size={iconTokens.md} color={colors.muted} strokeWidth={iconTokens.strokeWidth} />
+                  <Text style={[typography.label, { color: colors.ink }]}>Avisos sin configurar</Text>
+                </View>
+                <Text style={[typography.body, { color: colors.muted }]}>
+                  Aún falta configurar los avisos en el servidor.
+                </Text>
+              </View>
+            ) : !currentDeviceRegistered ? (
+              <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
+                <View style={styles.boxHeader}>
+                  <Bell size={iconTokens.md} color={colors.accent} strokeWidth={iconTokens.strokeWidth} />
+                  <Text style={[typography.label, { color: colors.ink }]}>Agrega este dispositivo</Text>
+                </View>
+                <Text style={[typography.body, { color: colors.muted }]}>
+                  {getWebNotificationPermission() === 'denied'
+                    ? 'Los avisos están bloqueados por el navegador. Permítelos en la configuración del sitio.'
+                    : 'Activa los avisos aquí para recibir recordatorios en Android o Windows incluso con la pestaña cerrada.'}
+                </Text>
+                <PhysicalButton
+                  label="Activar avisos en este dispositivo"
+                  variant="secondary"
+                  size="compact"
+                  loading={pushBusy}
+                  icon={
+                    <Bell
+                      size={iconTokens.sm}
+                      color={colors.ink}
+                      strokeWidth={iconTokens.strokeWidth}
+                    />
+                  }
+                  onPress={handleEnablePush}
                 />
-              ) : null}
+              </View>
+            ) : null}
 
-              {pushSupported && pushConfigured ? (
-                <View style={styles.group}>
-                  {pushSubscribed ? (
-                    <>
-                      <PhysicalButton
-                        label="Enviar aviso de prueba"
-                        variant="secondary"
-                        size="compact"
-                        loading={pushBusy}
-                        icon={
-                          <Send
-                            size={iconTokens.sm}
-                            color={colors.ink}
+            {pushDevices.length > 0 ? (
+              <View style={styles.group}>
+                {pushDevices.map((device) => {
+                  const isCurrent = Boolean(
+                    currentEndpointHash && device.endpointHash === currentEndpointHash
+                  );
+                  const isBusy = busyDeviceId === device.id;
+                  const isEditing = editingDeviceId === device.id;
+                  const displayName = device.deviceLabel || device.defaultLabel;
+                  const DeviceIcon =
+                    device.kind === 'phone'
+                      ? Smartphone
+                      : device.kind === 'tablet'
+                        ? Tablet
+                        : Monitor;
+
+                  return (
+                    <View
+                      key={device.id}
+                      style={[
+                        styles.deviceCard,
+                        {
+                          backgroundColor: colors.surface,
+                          borderColor: isCurrent ? colors.accent : colors.borderSubtle,
+                        },
+                      ]}
+                    >
+                      <View style={styles.deviceHeader}>
+                        <View
+                          style={[
+                            styles.deviceIconBox,
+                            {
+                              backgroundColor: device.enabled ? colors.surfaceElevated : colors.canvas,
+                              borderColor: colors.borderSubtle,
+                            },
+                          ]}
+                        >
+                          <DeviceIcon
+                            size={iconTokens.md}
+                            color={device.enabled ? colors.accent : colors.muted}
                             strokeWidth={iconTokens.strokeWidth}
                           />
-                        }
-                        onPress={handleTestPush}
-                      />
-                      <PhysicalButton
-                        label="Desactivar en este dispositivo"
-                        variant="ghost"
-                        size="compact"
-                        disabled={pushBusy}
-                        onPress={handleDisablePush}
-                      />
-                    </>
-                  ) : (
-                    <PhysicalButton
-                      label="Activar avisos en este dispositivo"
-                      variant="secondary"
-                      size="compact"
-                      loading={pushBusy}
-                      icon={
-                        <Bell
-                          size={iconTokens.sm}
-                          color={colors.ink}
-                          strokeWidth={iconTokens.strokeWidth}
+                        </View>
+
+                        <View style={styles.deviceTitleWrap}>
+                          <Text style={[typography.label, { color: colors.ink }]} numberOfLines={1}>
+                            {displayName}
+                          </Text>
+                          {device.deviceLabel ? (
+                            <Text style={[typography.meta, { color: colors.muted }]}>
+                              {device.defaultLabel}
+                            </Text>
+                          ) : null}
+                          <Text style={[typography.meta, { color: colors.muted }]}>
+                            {formatDeviceLastSeen(device.lastUsedAt)}
+                          </Text>
+                        </View>
+                      </View>
+
+                      <View style={styles.devicePills}>
+                        {isCurrent ? (
+                          <StatusPill label="Este dispositivo" tone="neutral" />
+                        ) : null}
+                        <StatusPill
+                          label={device.enabled ? 'Activo' : 'Pausado'}
+                          tone={device.enabled ? 'viable' : 'caution'}
                         />
-                      }
-                      onPress={handleEnablePush}
-                    />
-                  )}
-                </View>
-              ) : null}
-            </View>
+                      </View>
+
+                      {isEditing ? (
+                        <View style={styles.renameRow}>
+                          <TextInput
+                            value={editingDeviceName}
+                            onChangeText={setEditingDeviceName}
+                            placeholder={device.defaultLabel}
+                            placeholderTextColor={colors.muted}
+                            maxLength={60}
+                            accessibilityLabel="Nombre del dispositivo"
+                            style={[
+                              typography.body,
+                              styles.renameInput,
+                              {
+                                color: colors.ink,
+                                backgroundColor: colors.surfaceElevated,
+                                borderColor: colors.borderInteractive,
+                              },
+                            ]}
+                          />
+                          <View style={styles.deviceActions}>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`Guardar nombre de ${displayName}`}
+                              disabled={isBusy}
+                              onPress={() => handleSaveRenameDevice(device)}
+                              style={[
+                                styles.deviceActionBtn,
+                                {
+                                  backgroundColor: colors.accent,
+                                  borderColor: colors.accent,
+                                },
+                              ]}
+                            >
+                              <Text style={[typography.label, { color: colors.onAccent }]}>Guardar</Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel="Cancelar cambio de nombre"
+                              disabled={isBusy}
+                              onPress={() => {
+                                setEditingDeviceId(null);
+                                setEditingDeviceName('');
+                              }}
+                              style={[
+                                styles.deviceActionBtn,
+                                {
+                                  backgroundColor: colors.surfaceElevated,
+                                  borderColor: colors.borderInteractive,
+                                },
+                              ]}
+                            >
+                              <Text style={[typography.label, { color: colors.ink }]}>Cancelar</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      ) : (
+                        <View style={styles.deviceActions}>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Probar avisos en ${displayName}`}
+                            disabled={isBusy || !pushConfigured}
+                            onPress={() => handleTestSingleDevice(device)}
+                            style={[
+                              styles.deviceActionBtn,
+                              {
+                                backgroundColor: colors.surfaceElevated,
+                                borderColor: colors.borderInteractive,
+                              },
+                            ]}
+                          >
+                            <Send
+                              size={iconTokens.sm}
+                              color={colors.ink}
+                              strokeWidth={iconTokens.strokeWidth}
+                            />
+                            <Text style={[typography.meta, { color: colors.ink }]}>Probar</Text>
+                          </Pressable>
+
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              device.enabled
+                                ? `Pausar avisos en ${displayName}`
+                                : `Reanudar avisos en ${displayName}`
+                            }
+                            disabled={isBusy}
+                            onPress={() => handleToggleDeviceEnabled(device)}
+                            style={[
+                              styles.deviceActionBtn,
+                              {
+                                backgroundColor: colors.surfaceElevated,
+                                borderColor: colors.borderInteractive,
+                              },
+                            ]}
+                          >
+                            {device.enabled ? (
+                              <BellOff
+                                size={iconTokens.sm}
+                                color={colors.ink}
+                                strokeWidth={iconTokens.strokeWidth}
+                              />
+                            ) : (
+                              <Bell
+                                size={iconTokens.sm}
+                                color={colors.ink}
+                                strokeWidth={iconTokens.strokeWidth}
+                              />
+                            )}
+                            <Text style={[typography.meta, { color: colors.ink }]}>
+                              {device.enabled ? 'Pausar' : 'Reanudar'}
+                            </Text>
+                          </Pressable>
+
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Renombrar ${displayName}`}
+                            disabled={isBusy}
+                            onPress={() => handleStartRenameDevice(device)}
+                            style={[
+                              styles.deviceActionBtn,
+                              {
+                                backgroundColor: colors.surfaceElevated,
+                                borderColor: colors.borderInteractive,
+                              },
+                            ]}
+                          >
+                            <Pencil
+                              size={iconTokens.sm}
+                              color={colors.ink}
+                              strokeWidth={iconTokens.strokeWidth}
+                            />
+                            <Text style={[typography.meta, { color: colors.ink }]}>Renombrar</Text>
+                          </Pressable>
+
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Quitar ${displayName}`}
+                            disabled={isBusy}
+                            onPress={() => handleRemoveDevice(device)}
+                            style={[
+                              styles.deviceActionBtn,
+                              {
+                                backgroundColor: colors.surfaceElevated,
+                                borderColor: colors.borderInteractive,
+                              },
+                            ]}
+                          >
+                            <Trash2
+                              size={iconTokens.sm}
+                              color={colors.statusAlertInk}
+                              strokeWidth={iconTokens.strokeWidth}
+                            />
+                            <Text style={[typography.meta, { color: colors.statusAlertInk }]}>Quitar</Text>
+                          </Pressable>
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
+
+                {pushConfigured && enabledDevicesCount >= 2 ? (
+                  <PhysicalButton
+                    label={`Probar todos (${enabledDevicesCount})`}
+                    variant="secondary"
+                    size="compact"
+                    loading={pushBusy}
+                    icon={
+                      <Send
+                        size={iconTokens.sm}
+                        color={colors.ink}
+                        strokeWidth={iconTokens.strokeWidth}
+                      />
+                    }
+                    onPress={handleTestAllPush}
+                  />
+                ) : null}
+              </View>
+            ) : null}
           </View>
 
           {/* Sección 5 · Cuenta y acceso */}
@@ -577,5 +946,58 @@ const styles = StyleSheet.create({
   },
   tabular: {
     fontVariant: ['tabular-nums'],
+  },
+  deviceCard: {
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  deviceHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+  },
+  deviceIconBox: {
+    width: layout.hitboxMin,
+    height: layout.hitboxMin,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deviceTitleWrap: {
+    flex: 1,
+    gap: 2,
+  },
+  devicePills: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  deviceActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  deviceActionBtn: {
+    minHeight: layout.hitboxMin,
+    paddingHorizontal: spacing.md,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+  },
+  renameRow: {
+    gap: spacing.sm,
+  },
+  renameInput: {
+    minHeight: layout.hitboxMin,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
   },
 });

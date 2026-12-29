@@ -14,6 +14,10 @@ export interface PushSubscriptionRecord {
   p256dh: string;
   auth: string;
   userAgent: string | null;
+  deviceLabel: string | null;
+  enabled: boolean;
+  createdAt?: Date | string | null;
+  lastUsedAt?: Date | string | null;
 }
 
 export interface PushPayload {

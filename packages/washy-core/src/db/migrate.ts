@@ -102,9 +102,14 @@ export async function runMigrations(pool: Pool): Promise<void> {
       p256dh TEXT NOT NULL,
       auth TEXT NOT NULL,
       user_agent TEXT,
+      device_label TEXT,
+      enabled BOOLEAN NOT NULL DEFAULT TRUE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       last_used_at TIMESTAMPTZ
     );
+
+    ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS device_label TEXT;
+    ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE;
   `);
 }
 

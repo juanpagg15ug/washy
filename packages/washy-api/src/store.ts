@@ -65,6 +65,7 @@ export interface WashyStore {
     status: typeof schema.notificationLogs.$inferInsert.status;
   }): Promise<void>;
   listPushSubscriptions(userId?: string): Promise<PushSubscriptionRecord[]>;
+  getPushSubscriptionById(id: string, userId?: string): Promise<PushSubscriptionRecord | null>;
   upsertPushSubscription(input: {
     userId: string;
     userName: string;
@@ -73,8 +74,17 @@ export interface WashyStore {
     p256dh: string;
     auth: string;
     userAgent: string | null;
+    deviceLabel?: string | null;
+    enabled?: boolean;
   }): Promise<PushSubscriptionRecord>;
+  updatePushSubscription(input: {
+    id: string;
+    userId?: string;
+    deviceLabel?: string | null;
+    enabled?: boolean;
+  }): Promise<PushSubscriptionRecord | null>;
   deletePushSubscription(endpoint: string, userId?: string): Promise<void>;
+  deletePushSubscriptionById(id: string, userId?: string): Promise<boolean>;
   touchPushSubscription(endpoint: string): Promise<void>;
 }
 
@@ -267,9 +277,45 @@ export function createPgStore(
         p256dh: r.p256dh,
         auth: r.auth,
         userAgent: r.userAgent ?? null,
+        deviceLabel: r.deviceLabel ?? null,
+        enabled: r.enabled ?? true,
+        createdAt: r.createdAt ?? null,
+        lastUsedAt: r.lastUsedAt ?? null,
       }));
     },
-    async upsertPushSubscription({ userId, userName, userEmail, endpoint, p256dh, auth, userAgent }) {
+    async getPushSubscriptionById(id, userId) {
+      const rows = await db
+        .select()
+        .from(pushSubscriptions)
+        .where(eq(pushSubscriptions.id, id))
+        .limit(1);
+      const r = rows[0];
+      if (!r) return null;
+      if (userId && r.userId !== userId) return null;
+      return {
+        id: r.id,
+        userId: r.userId,
+        endpoint: r.endpoint,
+        p256dh: r.p256dh,
+        auth: r.auth,
+        userAgent: r.userAgent ?? null,
+        deviceLabel: r.deviceLabel ?? null,
+        enabled: r.enabled ?? true,
+        createdAt: r.createdAt ?? null,
+        lastUsedAt: r.lastUsedAt ?? null,
+      };
+    },
+    async upsertPushSubscription({
+      userId,
+      userName,
+      userEmail,
+      endpoint,
+      p256dh,
+      auth,
+      userAgent,
+      deviceLabel,
+      enabled,
+    }) {
       await db
         .insert(users)
         .values({ id: userId, name: userName, email: userEmail })
@@ -282,9 +328,17 @@ export function createPgStore(
         .limit(1);
 
       if (existing.length > 0) {
+        const current = existing[0];
         const [updated] = await db
           .update(pushSubscriptions)
-          .set({ userId, p256dh, auth, userAgent })
+          .set({
+            userId,
+            p256dh,
+            auth,
+            userAgent,
+            deviceLabel: deviceLabel !== undefined ? deviceLabel : current.deviceLabel,
+            enabled: enabled !== undefined ? enabled : current.enabled,
+          })
           .where(eq(pushSubscriptions.endpoint, endpoint))
           .returning();
         return {
@@ -294,6 +348,10 @@ export function createPgStore(
           p256dh: updated.p256dh,
           auth: updated.auth,
           userAgent: updated.userAgent ?? null,
+          deviceLabel: updated.deviceLabel ?? null,
+          enabled: updated.enabled ?? true,
+          createdAt: updated.createdAt ?? null,
+          lastUsedAt: updated.lastUsedAt ?? null,
         };
       }
 
@@ -306,6 +364,8 @@ export function createPgStore(
           p256dh,
           auth,
           userAgent,
+          deviceLabel: deviceLabel ?? null,
+          enabled: enabled ?? true,
         })
         .returning();
       return {
@@ -315,6 +375,41 @@ export function createPgStore(
         p256dh: inserted.p256dh,
         auth: inserted.auth,
         userAgent: inserted.userAgent ?? null,
+        deviceLabel: inserted.deviceLabel ?? null,
+        enabled: inserted.enabled ?? true,
+        createdAt: inserted.createdAt ?? null,
+        lastUsedAt: inserted.lastUsedAt ?? null,
+      };
+    },
+    async updatePushSubscription({ id, userId, deviceLabel, enabled }) {
+      const existingRows = await db
+        .select()
+        .from(pushSubscriptions)
+        .where(eq(pushSubscriptions.id, id))
+        .limit(1);
+      const current = existingRows[0];
+      if (!current) return null;
+      if (userId && current.userId !== userId) return null;
+
+      const [updated] = await db
+        .update(pushSubscriptions)
+        .set({
+          deviceLabel: deviceLabel !== undefined ? deviceLabel : current.deviceLabel,
+          enabled: enabled !== undefined ? enabled : current.enabled,
+        })
+        .where(eq(pushSubscriptions.id, id))
+        .returning();
+      return {
+        id: updated.id,
+        userId: updated.userId,
+        endpoint: updated.endpoint,
+        p256dh: updated.p256dh,
+        auth: updated.auth,
+        userAgent: updated.userAgent ?? null,
+        deviceLabel: updated.deviceLabel ?? null,
+        enabled: updated.enabled ?? true,
+        createdAt: updated.createdAt ?? null,
+        lastUsedAt: updated.lastUsedAt ?? null,
       };
     },
     async deletePushSubscription(endpoint, userId) {
@@ -329,6 +424,18 @@ export function createPgStore(
         }
       }
       await db.delete(pushSubscriptions).where(eq(pushSubscriptions.endpoint, endpoint));
+    },
+    async deletePushSubscriptionById(id, userId) {
+      const existingRows = await db
+        .select()
+        .from(pushSubscriptions)
+        .where(eq(pushSubscriptions.id, id))
+        .limit(1);
+      const current = existingRows[0];
+      if (!current) return false;
+      if (userId && current.userId !== userId) return false;
+      await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, id));
+      return true;
     },
     async touchPushSubscription(endpoint) {
       await db

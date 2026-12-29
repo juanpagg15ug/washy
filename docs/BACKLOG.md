@@ -27,7 +27,7 @@ tags:
 
 ## Sección A · En Proceso (`state: in_progress`)
 
-_Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + Google OAuth), `BL-QA-002` y **`BL-NUDGE-001`** (`web-push` VAPID + PWA instalable + cooldown determinista + ticker 60 s) ya están completados. Siguiente prioridad sugerida: **`BL-NUDGE-002`** (canal de respaldo Telegram/`ntfy`) o **`BL-PWA-001`** (`Open-Meteo` ampliado + caché offline)._
+_Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + Google OAuth), `BL-QA-002` y **`BL-NUDGE-001`** (`web-push` VAPID + PWA instalable + gestor multi-dispositivo **Tus dispositivos** estilo Google Devices / Encontrar mi dispositivo + cooldown determinista + ticker 60 s) ya están completados. Siguiente prioridad sugerida: **`BL-NUDGE-002`** (canal de respaldo Telegram/`ntfy`) o **`BL-PWA-001`** (`Open-Meteo` ampliado + caché offline)._
 
 ---
 

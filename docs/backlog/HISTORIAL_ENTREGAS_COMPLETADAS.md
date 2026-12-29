@@ -20,6 +20,21 @@ tags:
 
 ---
 
+## 2026-12-29 · Gestor Multi-Dispositivo Estilo Google Devices (`BL-NUDGE-001`)
+
+- **Esquema y dominio (`packages/washy-core/`):**
+  - Columnas aditivas `device_label` y `enabled` en `push_subscriptions` (`schema.ts` y `migrate.ts`, incluyendo `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` para migración segura en producción).
+  - Utilidad pura `src/rules/deviceLabel.ts` (`parseDeviceSummary(userAgent)` → `kind`, `os`, `browser`, `defaultLabel`) con 5 tests unitarios.
+- **API y privacidad (`packages/washy-api/`):**
+  - Nuevos endpoints protegidos por sesión: `GET /api/push/devices` (con `endpointHash` SHA-256 sin exponer `endpoint`, `p256dh` ni `auth`), `PATCH /api/push/devices/:id` (renombrar / pausar sin quitar), `POST /api/push/devices/:id/test` (prueba individual estilo *Play sound* y poda en `404`/`410`) y `DELETE /api/push/devices/:id` (eliminación remota).
+  - `upsertPushSubscription` conserva `device_label` y `enabled` al re-suscribir el mismo endpoint.
+  - `dispatchPushToUser` omite dispositivos pausados (`enabled = false`) en `/api/push/test` y `/api/reconcile`.
+- **Interfaz (`packages/washy-ui/app/settings.tsx`):**
+  - Evolucionada la sección **"Avisos en este dispositivo"** a **"Tus dispositivos"** con tarjetas por equipo (`Smartphone` / `Tablet` / `Monitor`), etiqueta **"Este dispositivo"** (por SHA-256 `endpointHash`), estado `Activo` / `Pausado`, último aviso, y acciones `>= 48dp` (`Probar`, `Pausar`/`Reanudar`, `Renombrar` inline y `Quitar`, además de `Probar todos` cuando hay ≥ 2 activos).
+  - Mocks equivalentes añadidos en `e2e/audit-api.cjs`.
+
+---
+
 ## 2026-12-29 · Notificaciones Web Push (VAPID), PWA Instalable y Cooldown (`BL-NUDGE-001`)
 
 - **Dominio y esquema (`packages/washy-core/`):**
