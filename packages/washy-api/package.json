@@ -1,0 +1,26 @@
+{
+  "name": "washy-api",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Washy Private API Server — PostgreSQL + Google OAuth 2.0 PKCE + PWA static host",
+  "scripts": {
+    "dev": "tsx src/server.ts",
+    "start": "tsx src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "^17.4.2",
+    "drizzle-orm": "^0.45.2",
+    "pg": "^8.13.1",
+    "washy-core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1",
+    "@types/pg": "^8.11.10",
+    "tsx": "^4.23.13",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.0"
+  }
+}

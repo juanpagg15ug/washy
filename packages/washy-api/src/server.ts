@@ -1,0 +1,902 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { eq, inArray, or } from 'drizzle-orm';
+import {
+  batches,
+  batchCategories,
+  batchEvents,
+  categories,
+  notificationLogs,
+  users,
+  userSettings,
+  washRules,
+} from 'washy-core/src/db/schema';
+import { runMigrations } from 'washy-core/src/db/migrate';
+import { DEFAULT_LOCAL_USER_ID, runSeed } from 'washy-core/src/db/seed';
+import { getNextBatchNumber } from 'washy-core/src/rules/batchNumber';
+import type { NaggingProfile } from 'washy-core/src/rules/nagging';
+import {
+  countActiveWip,
+  evaluateBatchReconciliation,
+  isWasherOccupied,
+  type ReconcilableBatchMetadata,
+} from 'washy-core/src/rules/reconciliation';
+import {
+  buildGoogleAuthUrl,
+  buildSetCookie,
+  createPkcePair,
+  exchangeGoogleCode,
+  isEmailAllowed,
+  loadAuthConfig,
+  OAUTH_STATE_COOKIE_NAME,
+  parseCookies,
+  SESSION_COOKIE_NAME,
+  signPayload,
+  validateAuthConfig,
+  verifyPayload,
+  type OAuthStatePayload,
+  type SessionPayload,
+} from './auth';
+import { db, pool } from './db';
+
+const PORT = Number.parseInt(process.env.PORT ?? '8081', 10) || 8081;
+const STATIC_DIR = path.resolve(
+  process.env.WASHY_STATIC_DIR || path.resolve(__dirname, '../../washy-ui/dist')
+);
+const authConfig = loadAuthConfig(process.env);
+const SESSION_MAX_AGE_SECS = 7 * 24 * 60 * 60;
+const OAUTH_STATE_MAX_AGE_SECS = 10 * 60;
+const USE_SECURE_COOKIE = authConfig.isProduction || authConfig.appOrigin.startsWith('https://');
+
+const VALID_BATCH_STATUSES = new Set([
+  'BACKLOG',
+  'SOAKING',
+  'WASHING',
+  'DRYING',
+  'READY_TO_FOLD',
+  'DONE',
+]);
+const VALID_EVENT_TYPES = new Set([
+  'STATE_CHANGE',
+  'HANDOFF',
+  'WEATHER_DELAY',
+  'ABORT',
+  'SYSTEM_AUTO_DONE',
+]);
+const VALID_NAGGING_PROFILES = new Set(['SOFT', 'MEDIUM', 'HARD']);
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+};
+
+interface RequestUser {
+  id: string;
+  email: string | null;
+  name: string;
+}
+
+function setSecurityHeaders(res: http.ServerResponse, req: http.IncomingMessage): void {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.length > 0) {
+    const isAllowedOrigin =
+      origin === authConfig.appOrigin ||
+      (!authConfig.isProduction && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin));
+    if (isAllowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Vary', 'Origin');
+    }
+  }
+}
+
+function sendJson(
+  res: http.ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders?: Record<string, string | string[]>
+): void {
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      res.setHeader(k, v);
+    }
+  }
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(JSON.stringify(body));
+}
+
+function redirect(
+  res: http.ServerResponse,
+  location: string,
+  setCookies?: string[]
+): void {
+  res.statusCode = 302;
+  res.setHeader('Location', location);
+  res.setHeader('Cache-Control', 'no-store');
+  if (setCookies && setCookies.length > 0) {
+    res.setHeader('Set-Cookie', setCookies);
+  }
+  res.end();
+}
+
+async function readJsonBody<T = Record<string, unknown>>(
+  req: http.IncomingMessage
+): Promise<T> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 1024 * 1024) {
+      throw new Error('PAYLOAD_TOO_LARGE');
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {} as T;
+  return JSON.parse(raw) as T;
+}
+
+function resolveRequestUser(req: http.IncomingMessage): RequestUser | null {
+  if (!authConfig.authRequired) {
+    return {
+      id: DEFAULT_LOCAL_USER_ID,
+      email: null,
+      name: 'Usuario Local',
+    };
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const session = verifyPayload<SessionPayload>(
+    cookies[SESSION_COOKIE_NAME],
+    authConfig.sessionSecret
+  );
+  if (!session) return null;
+  return {
+    id: session.userId,
+    email: session.email,
+    name: session.name,
+  };
+}
+
+function defaultSettings(userId: string) {
+  return {
+    userId,
+    defaultWasherMins: 30,
+    autoDoneDaysThreshold: 3,
+    naggingProfile: 'MEDIUM' as NaggingProfile,
+  };
+}
+
+async function loadEffectiveSettings(userId: string) {
+  const own = await db.select().from(userSettings).where(eq(userSettings.userId, userId));
+  if (own.length > 0) return own[0];
+  const anyRow = await db.select().from(userSettings).limit(1);
+  if (anyRow.length > 0) return anyRow[0];
+  return defaultSettings(userId);
+}
+
+function serveStaticFile(reqPath: string, res: http.ServerResponse): void {
+  const decodedPath = (() => {
+    try {
+      return decodeURIComponent(reqPath);
+    } catch {
+      return reqPath;
+    }
+  })();
+
+  const safeRelative = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+  const resolved = path.resolve(STATIC_DIR, safeRelative);
+  const rootWithSep = STATIC_DIR.endsWith(path.sep) ? STATIC_DIR : `${STATIC_DIR}${path.sep}`;
+
+  if (resolved !== STATIC_DIR && !resolved.startsWith(rootWithSep)) {
+    res.statusCode = 403;
+    res.end('Forbidden');
+    return;
+  }
+
+  let filePath = resolved;
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    // Fallback SPA a index.html si no tiene extensión o no existe ruta física
+    const indexHtml = path.join(STATIC_DIR, 'index.html');
+    if (fs.existsSync(indexHtml) && !path.extname(safeRelative)) {
+      filePath = indexHtml;
+    } else if (fs.existsSync(indexHtml) && safeRelative.startsWith('batch/')) {
+      filePath = indexHtml;
+    } else {
+      res.statusCode = 404;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('Not found');
+      return;
+    }
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
+  res.statusCode = 200;
+  res.setHeader('Content-Type', mime);
+  if (ext === '.woff2' || ext === '.woff' || filePath.includes(`${path.sep}_expo${path.sep}`)) {
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  } else if (ext === '.html') {
+    res.setHeader('Cache-Control', 'no-cache');
+  }
+  fs.createReadStream(filePath).pipe(res);
+}
+
+async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  setSecurityHeaders(res, req);
+
+  const method = (req.method ?? 'GET').toUpperCase();
+  if (method === 'OPTIONS') {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+
+  const host = req.headers.host ?? `localhost:${PORT}`;
+  const url = new URL(req.url ?? '/', `http://${host}`);
+  const pathname = url.pathname;
+
+  // ==========================
+  // RUTAS PÚBLICAS DE SALUD / AUTH
+  // ==========================
+  if (method === 'GET' && pathname === '/api/health') {
+    try {
+      await pool.query('SELECT 1');
+      sendJson(res, 200, {
+        ok: true,
+        db: 'connected',
+        authRequired: authConfig.authRequired,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('[washy-api:health]', err instanceof Error ? err.message : err);
+      sendJson(res, 503, {
+        ok: false,
+        db: 'disconnected',
+        authRequired: authConfig.authRequired,
+        timestamp: new Date().toISOString(),
+      });
+    }
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/auth/me') {
+    const user = resolveRequestUser(req);
+    sendJson(res, 200, {
+      authRequired: authConfig.authRequired,
+      authenticated: Boolean(user),
+      user,
+    });
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/auth/google') {
+    if (!authConfig.googleConfigured) {
+      sendJson(res, 503, {
+        error: 'GOOGLE_OAUTH_NOT_CONFIGURED',
+        message: 'Google OAuth no está configurado en este entorno.',
+      });
+      return;
+    }
+
+    const state = crypto.randomBytes(24).toString('base64url');
+    const { codeVerifier, codeChallenge } = createPkcePair();
+    const stateToken = signPayload(
+      {
+        state,
+        codeVerifier,
+        exp: Date.now() + OAUTH_STATE_MAX_AGE_SECS * 1000,
+      } satisfies OAuthStatePayload,
+      authConfig.sessionSecret
+    );
+
+    const stateCookie = buildSetCookie(OAUTH_STATE_COOKIE_NAME, stateToken, {
+      maxAge: OAUTH_STATE_MAX_AGE_SECS,
+      secure: USE_SECURE_COOKIE,
+    });
+    redirect(res, buildGoogleAuthUrl(authConfig, state, codeChallenge), [stateCookie]);
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/auth/google/callback') {
+    const clearStateCookie = buildSetCookie(OAUTH_STATE_COOKIE_NAME, '', {
+      maxAge: 0,
+      secure: USE_SECURE_COOKIE,
+    });
+
+    if (!authConfig.googleConfigured) {
+      redirect(res, '/?authError=not_configured', [clearStateCookie]);
+      return;
+    }
+
+    const code = url.searchParams.get('code');
+    const state = url.searchParams.get('state');
+    const cookies = parseCookies(req.headers.cookie);
+    const savedState = verifyPayload<OAuthStatePayload>(
+      cookies[OAUTH_STATE_COOKIE_NAME],
+      authConfig.sessionSecret
+    );
+
+    if (!code || !state || !savedState || savedState.state !== state) {
+      redirect(res, '/?authError=invalid_state', [clearStateCookie]);
+      return;
+    }
+
+    try {
+      const info = await exchangeGoogleCode(authConfig, code, savedState.codeVerifier);
+      if (!info.email_verified || !isEmailAllowed(info.email, authConfig.allowedEmails)) {
+        redirect(res, '/?authError=unauthorized', [clearStateCookie]);
+        return;
+      }
+
+      const normalizedEmail = info.email.trim().toLowerCase();
+      const existing = await db
+        .select()
+        .from(users)
+        .where(or(eq(users.googleSub, info.sub), eq(users.email, normalizedEmail)))
+        .limit(1);
+
+      let userId: string;
+      if (existing.length > 0) {
+        userId = existing[0].id;
+        await db
+          .update(users)
+          .set({
+            email: normalizedEmail,
+            googleSub: info.sub,
+            name: info.name,
+          })
+          .where(eq(users.id, userId));
+      } else {
+        userId = `google-${info.sub}`;
+        await db
+          .insert(users)
+          .values({
+            id: userId,
+            email: normalizedEmail,
+            googleSub: info.sub,
+            name: info.name,
+          })
+          .onConflictDoNothing({ target: users.id });
+      }
+
+      const sessionToken = signPayload(
+        {
+          userId,
+          email: normalizedEmail,
+          name: info.name,
+          exp: Date.now() + SESSION_MAX_AGE_SECS * 1000,
+        } satisfies SessionPayload,
+        authConfig.sessionSecret
+      );
+
+      const sessionCookie = buildSetCookie(SESSION_COOKIE_NAME, sessionToken, {
+        maxAge: SESSION_MAX_AGE_SECS,
+        secure: USE_SECURE_COOKIE,
+      });
+
+      redirect(res, '/', [clearStateCookie, sessionCookie]);
+    } catch (err) {
+      console.error('[washy-api:oauth-callback]', err instanceof Error ? err.message : err);
+      redirect(res, '/?authError=oauth_failed', [clearStateCookie]);
+    }
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/auth/logout') {
+    const clearSessionCookie = buildSetCookie(SESSION_COOKIE_NAME, '', {
+      maxAge: 0,
+      secure: USE_SECURE_COOKIE,
+    });
+    sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearSessionCookie });
+    return;
+  }
+
+  // ==========================
+  // RUTAS PROTEGIDAS /api/*
+  // ==========================
+  if (pathname.startsWith('/api/')) {
+    const user = resolveRequestUser(req);
+    if (!user) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/bootstrap') {
+      const [allBatches, allLinks, allCats, allRules, settings] = await Promise.all([
+        db.select().from(batches),
+        db.select().from(batchCategories),
+        db.select().from(categories),
+        db.select().from(washRules),
+        loadEffectiveSettings(user.id),
+      ]);
+      sendJson(res, 200, {
+        batches: allBatches,
+        batchCategories: allLinks,
+        categories: allCats,
+        washRules: allRules,
+        settings,
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/batches') {
+      let body: {
+        status?: string;
+        priorityScore?: number;
+        metadata?: Record<string, unknown>;
+        categoryId?: string;
+        enforceWipGuard?: boolean;
+      };
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        sendJson(res, 400, { error: 'INVALID_JSON' });
+        return;
+      }
+
+      const nextStatus =
+        body.status && VALID_BATCH_STATUSES.has(body.status) ? body.status : 'BACKLOG';
+      const priorityScore =
+        typeof body.priorityScore === 'number' && Number.isFinite(body.priorityScore)
+          ? Math.round(body.priorityScore)
+          : 0;
+
+      const allBatches = await db.select().from(batches);
+      if (body.enforceWipGuard === true) {
+        const activeCount = countActiveWip(allBatches);
+        const washerBusy = isWasherOccupied(
+          allBatches.map((b) => ({
+            status: b.status,
+            metadata: (b.metadata ?? null) as ReconcilableBatchMetadata | null,
+          }))
+        );
+        if (activeCount >= 2 || washerBusy) {
+          sendJson(res, 409, {
+            error: 'WIP_LIMIT_REACHED',
+            washerBusy,
+            activeCount,
+          });
+          return;
+        }
+      }
+
+      const incomingMeta =
+        body.metadata && typeof body.metadata === 'object' ? { ...body.metadata } : {};
+      if (typeof incomingMeta.batchNumber !== 'string' || typeof incomingMeta.batchSeq !== 'number') {
+        const { batchSeq, batchNumber } = getNextBatchNumber(
+          allBatches.map((b) => ({
+            metadata: (b.metadata ?? null) as { batchSeq?: number; batchNumber?: string } | null,
+          }))
+        );
+        incomingMeta.batchSeq = batchSeq;
+        incomingMeta.batchNumber = batchNumber;
+      }
+
+      const newId = crypto.randomUUID();
+      const [inserted] = await db
+        .insert(batches)
+        .values({
+          id: newId,
+          status: nextStatus as typeof batches.$inferInsert.status,
+          priorityScore,
+          ownerId: user.id,
+          createdAt: new Date(),
+          metadata: incomingMeta,
+        })
+        .returning();
+
+      if (typeof body.categoryId === 'string' && body.categoryId.trim().length > 0) {
+        await db
+          .insert(batchCategories)
+          .values({ batchId: newId, categoryId: body.categoryId.trim() })
+          .onConflictDoNothing();
+      }
+
+      await db.insert(batchEvents).values({
+        id: crypto.randomUUID(),
+        batchId: newId,
+        eventType: 'STATE_CHANGE',
+        toStatus: nextStatus as typeof batches.$inferInsert.status,
+        actorId: user.id,
+        createdAt: new Date(),
+      });
+
+      sendJson(res, 201, { batch: inserted });
+      return;
+    }
+
+    const batchMatch = pathname.match(/^\/api\/batches\/([^/]+)$/);
+    if (batchMatch && batchMatch[1]) {
+      const batchId = decodeURIComponent(batchMatch[1]);
+
+      if (method === 'GET') {
+        const [batchRows, allBatches, allCats, allRules, settings] = await Promise.all([
+          db.select().from(batches).where(eq(batches.id, batchId)),
+          db.select().from(batches),
+          db.select().from(categories),
+          db.select().from(washRules),
+          loadEffectiveSettings(user.id),
+        ]);
+        if (batchRows.length === 0) {
+          sendJson(res, 404, { error: 'NOT_FOUND' });
+          return;
+        }
+        sendJson(res, 200, {
+          batch: batchRows[0],
+          allBatches,
+          categories: allCats,
+          washRules: allRules,
+          settings,
+        });
+        return;
+      }
+
+      if (method === 'PATCH') {
+        let body: {
+          status?: string;
+          metadata?: Record<string, unknown>;
+          unsetMetadataKeys?: string[];
+          categoryId?: string;
+          eventType?: string;
+          recordEvent?: boolean;
+        };
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'INVALID_JSON' });
+          return;
+        }
+
+        const existingRows = await db.select().from(batches).where(eq(batches.id, batchId));
+        if (existingRows.length === 0) {
+          sendJson(res, 404, { error: 'NOT_FOUND' });
+          return;
+        }
+        const current = existingRows[0];
+        const currentMeta =
+          current.metadata && typeof current.metadata === 'object'
+            ? { ...(current.metadata as Record<string, unknown>) }
+            : {};
+
+        if (body.metadata && typeof body.metadata === 'object') {
+          for (const [k, v] of Object.entries(body.metadata)) {
+            if (v === undefined) {
+              delete currentMeta[k];
+            } else {
+              currentMeta[k] = v;
+            }
+          }
+        }
+        if (Array.isArray(body.unsetMetadataKeys)) {
+          for (const key of body.unsetMetadataKeys) {
+            if (typeof key === 'string') {
+              delete currentMeta[key];
+            }
+          }
+        }
+
+        const nextStatus =
+          body.status && VALID_BATCH_STATUSES.has(body.status) ? body.status : current.status;
+        const statusChanged = nextStatus !== current.status;
+
+        const [updated] = await db
+          .update(batches)
+          .set({
+            status: nextStatus as typeof batches.$inferInsert.status,
+            metadata: currentMeta,
+          })
+          .where(eq(batches.id, batchId))
+          .returning();
+
+        if (typeof body.categoryId === 'string' && body.categoryId.trim().length > 0) {
+          await db
+            .insert(batchCategories)
+            .values({ batchId, categoryId: body.categoryId.trim() })
+            .onConflictDoNothing();
+        }
+
+        if (statusChanged || body.recordEvent === true) {
+          const eventType =
+            body.eventType && VALID_EVENT_TYPES.has(body.eventType)
+              ? body.eventType
+              : 'STATE_CHANGE';
+          await db.insert(batchEvents).values({
+            id: crypto.randomUUID(),
+            batchId,
+            eventType: eventType as typeof batchEvents.$inferInsert.eventType,
+            fromStatus: current.status,
+            toStatus: nextStatus as typeof batches.$inferInsert.status,
+            actorId: user.id,
+            metadata: body.metadata ?? null,
+            createdAt: new Date(),
+          });
+        }
+
+        sendJson(res, 200, { batch: updated });
+        return;
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/reconcile') {
+      const settings = await loadEffectiveSettings(user.id);
+      const naggingProfile = (settings.naggingProfile as NaggingProfile) || 'MEDIUM';
+      const autoDoneDaysThreshold = settings.autoDoneDaysThreshold ?? 3;
+      const defaultWasherMins = settings.defaultWasherMins ?? 30;
+
+      const candidateBatches = await db
+        .select()
+        .from(batches)
+        .where(inArray(batches.status, ['WASHING', 'SOAKING', 'READY_TO_FOLD']));
+
+      const nowMs = Date.now();
+      const notifications: Array<{
+        batchId: string;
+        action: 'NOTIFY_NEEDS_HANGING' | 'NOTIFY_SOAK_READY';
+        title: string;
+        body: string;
+        severity: string;
+      }> = [];
+
+      for (const batch of candidateBatches) {
+        const metadata = ((batch.metadata ?? {}) as Record<string, unknown>) as ReconcilableBatchMetadata;
+        let durationMins = defaultWasherMins;
+
+        if (batch.status === 'WASHING') {
+          const ruleResult = await db
+            .select({ duration: washRules.baseDurationMins })
+            .from(batchCategories)
+            .innerJoin(categories, eq(batchCategories.categoryId, categories.id))
+            .innerJoin(washRules, eq(categories.defaultWashRuleId, washRules.id))
+            .where(eq(batchCategories.batchId, batch.id))
+            .limit(1);
+          if (ruleResult.length > 0 && ruleResult[0].duration) {
+            durationMins = ruleResult[0].duration;
+          }
+        }
+
+        const decision = evaluateBatchReconciliation({
+          batch: {
+            id: batch.id,
+            status: batch.status,
+            createdAt: batch.createdAt,
+            metadata,
+          },
+          nowMs,
+          durationMins,
+          naggingProfile,
+          autoDoneDaysThreshold,
+        });
+
+        if (decision.action === 'AUTO_DONE_CHAIR_BUFFER') {
+          await db.update(batches).set({ status: 'DONE' }).where(eq(batches.id, batch.id));
+          await db.insert(batchEvents).values({
+            id: crypto.randomUUID(),
+            batchId: batch.id,
+            eventType: 'SYSTEM_AUTO_DONE',
+            fromStatus: 'READY_TO_FOLD',
+            toStatus: 'DONE',
+            actorId: null,
+            createdAt: new Date(),
+            metadata: {
+              note: 'Cierre automático sin culpa (tolerancia silla-clóset)',
+              idleDays: decision.idleDays,
+            },
+          });
+          continue;
+        }
+
+        if (
+          decision.action === 'NOTIFY_NEEDS_HANGING' &&
+          (!metadata.machineFinishedAt || !metadata.needsHangingAlert)
+        ) {
+          const updatedMeta: Record<string, unknown> = {
+            ...metadata,
+            machineFinishedAt: metadata.machineFinishedAt ?? decision.machineFinishedAt,
+            needsHangingAlert: true,
+          };
+          await db
+            .update(batches)
+            .set({ metadata: updatedMeta })
+            .where(eq(batches.id, batch.id));
+          Object.assign(metadata, updatedMeta);
+        }
+
+        if (
+          (decision.action === 'NOTIFY_NEEDS_HANGING' || decision.action === 'NOTIFY_SOAK_READY') &&
+          decision.nagging.shouldNotify
+        ) {
+          const notifType =
+            decision.nagging.severity === 'CRITICAL'
+              ? 'CRITICAL'
+              : decision.nagging.severity === 'WARNING'
+                ? 'NAGGING'
+                : 'REMINDER';
+
+          const prevSent =
+            typeof metadata.naggingNotificationsSent === 'number'
+              ? metadata.naggingNotificationsSent
+              : 0;
+
+          const nextMeta: Record<string, unknown> = {
+            ...metadata,
+            naggingNotificationsSent: prevSent + 1,
+            lastReconciliationAlertAt: nowMs,
+          };
+          await db
+            .update(batches)
+            .set({ metadata: nextMeta })
+            .where(eq(batches.id, batch.id));
+
+          await db.insert(notificationLogs).values({
+            id: crypto.randomUUID(),
+            batchId: batch.id,
+            type: notifType,
+            scheduledFor: new Date(nowMs),
+            deliveredAt: null,
+            status: 'PENDING',
+          });
+
+          notifications.push({
+            batchId: batch.id,
+            action: decision.action,
+            title: decision.nagging.title,
+            body: decision.nagging.body,
+            severity: decision.nagging.severity,
+          });
+        }
+      }
+
+      sendJson(res, 200, {
+        reconciledCount: candidateBatches.length,
+        notifications,
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/settings') {
+      const settings = await loadEffectiveSettings(user.id);
+      sendJson(res, 200, { settings });
+      return;
+    }
+
+    if (method === 'PUT' && pathname === '/api/settings') {
+      let body: {
+        naggingProfile?: string;
+        autoDoneDaysThreshold?: number;
+        defaultWasherMins?: number;
+      };
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        sendJson(res, 400, { error: 'INVALID_JSON' });
+        return;
+      }
+
+      const naggingProfile =
+        body.naggingProfile && VALID_NAGGING_PROFILES.has(body.naggingProfile)
+          ? (body.naggingProfile as NaggingProfile)
+          : null;
+      const autoDoneDaysThreshold =
+        typeof body.autoDoneDaysThreshold === 'number' &&
+        Number.isInteger(body.autoDoneDaysThreshold) &&
+        body.autoDoneDaysThreshold >= 1 &&
+        body.autoDoneDaysThreshold <= 30
+          ? body.autoDoneDaysThreshold
+          : null;
+      const defaultWasherMins =
+        typeof body.defaultWasherMins === 'number' &&
+        Number.isInteger(body.defaultWasherMins) &&
+        body.defaultWasherMins >= 10 &&
+        body.defaultWasherMins <= 240
+          ? body.defaultWasherMins
+          : null;
+
+      if (!naggingProfile || autoDoneDaysThreshold === null || defaultWasherMins === null) {
+        sendJson(res, 400, { error: 'INVALID_SETTINGS' });
+        return;
+      }
+
+      await db
+        .insert(users)
+        .values({
+          id: user.id,
+          name: user.name,
+          email: user.email,
+        })
+        .onConflictDoNothing({ target: users.id });
+
+      const existing = await db.select().from(userSettings).where(eq(userSettings.userId, user.id));
+      let saved;
+      if (existing.length > 0) {
+        const [updated] = await db
+          .update(userSettings)
+          .set({
+            naggingProfile,
+            autoDoneDaysThreshold,
+            defaultWasherMins,
+          })
+          .where(eq(userSettings.userId, user.id))
+          .returning();
+        saved = updated;
+      } else {
+        const [inserted] = await db
+          .insert(userSettings)
+          .values({
+            userId: user.id,
+            naggingProfile,
+            autoDoneDaysThreshold,
+            defaultWasherMins,
+          })
+          .returning();
+        saved = inserted;
+      }
+
+      sendJson(res, 200, { settings: saved });
+      return;
+    }
+
+    sendJson(res, 404, { error: 'API_NOT_FOUND' });
+    return;
+  }
+
+  // ==========================
+  // HOSTING ESTÁTICO PWA
+  // ==========================
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.statusCode = 405;
+    res.end('Method not allowed');
+    return;
+  }
+  serveStaticFile(pathname, res);
+}
+
+async function start(): Promise<void> {
+  validateAuthConfig(authConfig);
+  await runMigrations(pool);
+  await runSeed(db);
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      console.error('[washy-api:unhandled]', err instanceof Error ? err.message : err);
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: 'INTERNAL_SERVER_ERROR' });
+      } else {
+        res.end();
+      }
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `[washy-api] Escuchando en http://localhost:${PORT} (authRequired=${authConfig.authRequired}, googleConfigured=${authConfig.googleConfigured})`
+    );
+  });
+}
+
+start().catch((err) => {
+  console.error('[washy-api:boot-error]', err instanceof Error ? err.message : err);
+  process.exit(1);
+});

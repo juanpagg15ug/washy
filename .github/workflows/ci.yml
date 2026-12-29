@@ -44,8 +44,17 @@ jobs:
     - name: Run Typecheck (Core)
       run: pnpm --filter washy-core exec tsc --noEmit
 
-    - name: Run Tests
-      run: pnpm test
+    - name: Run Typecheck (API)
+      run: pnpm --filter washy-api run typecheck
+
+    - name: Run Typecheck (UI)
+      run: pnpm --filter washy-ui run typecheck
+
+    - name: Run Tests (Core)
+      run: pnpm --filter washy-core run test
+
+    - name: Run Tests (API)
+      run: pnpm --filter washy-api run test
 
     - name: Build UI (Validate Production Build)
       run: pnpm --filter washy-ui run build
