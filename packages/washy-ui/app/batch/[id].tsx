@@ -1,519 +1,777 @@
-import React, { useEffect, useState } from 'react';
-import { View, Text, StyleSheet, ActivityIndicator, Platform } from 'react-native';
+import React, { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { db } from '../../src/shared/lib/db';
-import { batches, batchEvents } from 'washy-core/src/db/schema';
-import { eq } from 'drizzle-orm';
-import { PhysicalButton } from '../../src/shared/ui/PhysicalButton';
+import * as Notifications from 'expo-notifications';
+import { ChevronLeft, Pencil } from 'lucide-react';
+import {
+  countActiveWip,
+  isWasherOccupied,
+  type ReconcilableBatchMetadata,
+} from 'washy-core/src/rules/reconciliation';
+import { resolveBatchNumber } from 'washy-core/src/rules/batchNumber';
+import { checkSemaphore, type SemaphoreColor } from 'washy-core/src/rules/semaphore';
+import { IconButton, InlineNotice, PhysicalButton, RitualScreenShell, StatusPill } from '../../src/components/ui';
+import {
+  AnchorStep,
+  ClassificationStep,
+  ClosureStep,
+  DoneStep,
+  DryingStep,
+  HangingStep,
+  SoakingStep,
+  TimeCheckStep,
+  WashingStep,
+} from '../../src/features/ritual/RitualStepViews';
+import type {
+  CategoryOption,
+  ClosureGoal,
+  EnergyLevel,
+  RitualStep,
+  SoakingLocation,
+  WashyBatchMetadata,
+} from '../../src/features/ritual/types';
+import {
+  ApiError,
+  fetchBatchDetail,
+  updateBatchRemote,
+  type WashyBatch,
+  type WashyBatchStatus,
+} from '../../src/shared/lib/api';
+import { formatBatchRailLabel, formatCategoryPlainName } from '../../src/shared/lib/plainLanguage';
+import { fetchDryingEstimate } from '../../src/shared/lib/weather';
+import { useTheme } from '../../src/shared/theme/ThemeProvider';
+import { iconTokens, layout, radius, spacing, typography } from '../../src/shared/theme/tokens';
+
+const MS_PER_MIN = 60 * 1000;
+const MS_PER_DAY = 24 * 60 * MS_PER_MIN;
 
 export default function BatchFlowScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
-  
+  const { colors } = useTheme();
+
   const [loading, setLoading] = useState(true);
-  const [batch, setBatch] = useState<any>(null);
+  const [saving, setSaving] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [batch, setBatch] = useState<WashyBatch | null>(null);
+  const [batchCode, setBatchCode] = useState<string>('T-001');
+  const [flowStep, setFlowStep] = useState<RitualStep>('TIME_CHECK');
+  const [closureGoal, setClosureGoal] = useState<ClosureGoal | null>(null);
+  const [categoriesList, setCategoriesList] = useState<CategoryOption[]>([]);
+  const [categoriesLoading, setCategoriesLoading] = useState(true);
+  const [semaphoreColor, setSemaphoreColor] = useState<SemaphoreColor>('GREEN');
+  const [showChairPrompt, setShowChairPrompt] = useState(false);
+  const [canStartAnother, setCanStartAnother] = useState(false);
+  const [editingLabel, setEditingLabel] = useState(false);
+  const [draftLabel, setDraftLabel] = useState('');
 
-  // Sub-estados efímeros de la UI (separando la acción física de colgar del secado pasivo)
-  const [flowStep, setFlowStep] = useState<'TIME_CHECK' | 'ANCHOR' | 'CLASSIFICATION' | 'WASHING' | 'HANGING' | 'DRYING' | 'CLOSURE' | 'DONE'>('TIME_CHECK');
-  const [closureGoal, setClosureGoal] = useState<'MINI' | 'PLUS' | 'ELITE' | null>(null);
-  const [categoriesList, setCategoriesList] = useState<any[]>([]);
-  const [backlogCount, setBacklogCount] = useState(0);
-  const [wipCount, setWipCount] = useState(0);
+  const loadData = useCallback(async () => {
+    if (!id) return;
+    setLoading(true);
+    setErrorMessage(null);
 
-  useEffect(() => {
-    async function loadCategories() {
-      try {
-        const { categories } = require('washy-core/src/db/schema');
-        const cats = await db.select().from(categories);
-        setCategoriesList(cats);
-      } catch (e) {
-        console.error("Error loading categories", e);
+    try {
+      const [detail, weather] = await Promise.all([
+        fetchBatchDetail(id),
+        fetchDryingEstimate(),
+      ]);
+
+      const {
+        batch: b,
+        allBatches,
+        categories: catsRows,
+        washRules: rulesRows,
+        settings,
+      } = detail;
+
+      const sem = checkSemaphore(new Date(), weather.sunsetHour, weather.dryingHours, weather.rainLikely);
+      setSemaphoreColor(sem.color);
+
+      const ruleMap = new Map<string, number>();
+      for (const r of rulesRows) {
+        ruleMap.set(r.id, r.baseDurationMins);
       }
-    }
-    loadCategories();
-  }, []);
-  useEffect(() => {
-    async function loadBatch() {
-      if (!id) return;
-      const result = await db.select().from(batches).where(eq(batches.id, id));
-      if (result.length > 0) {
-        const b = result[0];
-        setBatch(b);
-        // Si la tanda ya estaba en curso, retomamos el paso correspondiente
-        if (b.status === 'WASHING') setFlowStep('WASHING');
-        else if (b.status === 'DRYING') setFlowStep('DRYING');
-        else if (b.status === 'READY_TO_FOLD') setFlowStep('CLOSURE');
+
+      const mappedCats: CategoryOption[] = catsRows.map((c) => ({
+        id: c.id,
+        name: c.name,
+        defaultWashRuleId: c.defaultWashRuleId ?? null,
+        durationMins: (c.defaultWashRuleId ? ruleMap.get(c.defaultWashRuleId) : undefined) ?? 30,
+      }));
+      setCategoriesList(mappedCats);
+      setCategoriesLoading(false);
+
+      const thresholdDays = settings?.autoDoneDaysThreshold ?? 3;
+      const nowMs = Date.now();
+      const recentDone = allBatches.some((item) => {
+        if (item.id === id || item.status !== 'DONE') return false;
+        const itemMeta = (item.metadata ?? {}) as WashyBatchMetadata;
+        const ts = itemMeta.dryingFinishedAt ?? new Date(item.createdAt).getTime();
+        return Number.isFinite(ts) && nowMs - ts <= thresholdDays * MS_PER_DAY;
+      });
+      setShowChairPrompt(recentDone);
+
+      const activeCount = countActiveWip(allBatches);
+      const washerBusy = isWasherOccupied(
+        allBatches.map((item) => ({
+          status: item.status,
+          metadata: (item.metadata ?? null) as ReconcilableBatchMetadata | null,
+        }))
+      );
+      setCanStartAnother(activeCount < 2 && !washerBusy);
+
+      const meta = (b.metadata ?? {}) as WashyBatchMetadata;
+      setBatch(b);
+      setBatchCode(
+        resolveBatchNumber(
+          { id: b.id, createdAt: b.createdAt, metadata: meta },
+          allBatches.map((row) => ({
+            id: row.id,
+            createdAt: row.createdAt,
+            metadata: (row.metadata ?? null) as any,
+          }))
+        )
+      );
+
+      if (b.status === 'SOAKING') {
+        setFlowStep('SOAKING');
+      } else if (b.status === 'WASHING') {
+        const pastExpected =
+          typeof meta.expectedMachineFinishAt === 'number' &&
+          Date.now() >= meta.expectedMachineFinishAt;
+        if (meta.needsHangingAlert || typeof meta.machineFinishedAt === 'number' || pastExpected) {
+          setFlowStep('HANGING');
+        } else {
+          setFlowStep('WASHING');
+        }
+      } else if (b.status === 'DRYING') {
+        setFlowStep('DRYING');
+      } else if (b.status === 'READY_TO_FOLD') {
+        setFlowStep('CLOSURE');
+        if (meta.closureGoal) setClosureGoal(meta.closureGoal);
+      } else if (b.status === 'DONE') {
+        setFlowStep('DONE');
+      } else {
+        const resumableStep = meta.lastStep;
+        if (
+          resumableStep === 'TIME_CHECK' ||
+          resumableStep === 'ANCHOR' ||
+          resumableStep === 'CLASSIFICATION'
+        ) {
+          setFlowStep(resumableStep);
+        } else {
+          setFlowStep('TIME_CHECK');
+        }
       }
+      setDraftLabel(meta.label ?? '');
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        setBatch(null);
+      } else {
+        console.error('Error cargando tanda:', e);
+        setErrorMessage('No pudimos cargar tu tanda. Revisa tu conexión e intenta de nuevo.');
+      }
+    } finally {
       setLoading(false);
+      setCategoriesLoading(false);
     }
-    loadBatch();
   }, [id]);
 
   useEffect(() => {
-    async function fetchStats() {
-      try {
-        const all = await db.select().from(batches);
-        setBacklogCount(all.filter((b: any) => b.status === 'BACKLOG').length);
-        setWipCount(all.filter((b: any) => ['SOAKING', 'WASHING', 'DRYING', 'READY_TO_FOLD'].includes(b.status)).length);
-      } catch (e) {}
-    }
-    fetchStats();
-  }, [flowStep]); // Se recalcula si avanzamos de paso
+    loadData();
+  }, [loadData]);
 
-  const updateBatchStatus = async (newStatus: string, metadataUpdates?: any) => {
+  const scheduleNativeAlert = async (title: string, body: string, seconds: number): Promise<string | null> => {
+    if (Platform.OS === 'web') return null;
     try {
-      // 1. Cancelación Inteligente: Si hay una notificación pendiente para este paso, la cancelamos
-      if (batch?.metadata?.pendingNotificationId) {
-        try {
-          const Notifications = require('expo-notifications');
-          await Notifications.cancelScheduledNotificationAsync(batch.metadata.pendingNotificationId);
-          console.log("Cancelada notificación huérfana inteligente:", batch.metadata.pendingNotificationId);
-        } catch (e) { console.warn("Error cancelando notificación", e); }
-      }
-
-      // 2. Mezclamos la nueva metadata y limpiamos el ID anterior a menos que el update traiga uno nuevo
-      const newMetadata = {
-        ...(batch?.metadata || {}),
-        ...(metadataUpdates || {}),
-      };
-      if (!metadataUpdates?.pendingNotificationId) {
-        delete newMetadata.pendingNotificationId;
-      }
-
-      await db.update(batches).set({ status: newStatus as any, metadata: newMetadata }).where(eq(batches.id, id));
-      await db.insert(batchEvents).values({
-        id: crypto.randomUUID(),
-        batchId: id,
-        eventType: 'STATE_CHANGE',
-        fromStatus: batch.status,
-        toStatus: newStatus as any,
-        createdAt: new Date(),
+      const { status } = await Notifications.getPermissionsAsync();
+      if (status !== 'granted') return null;
+      return await Notifications.scheduleNotificationAsync({
+        content: { title, body, sound: true, data: { batchId: id } },
+        trigger: {
+          type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
+          seconds: Math.max(1, seconds),
+        },
       });
-      setBatch({ ...batch, status: newStatus, metadata: newMetadata });
-    } catch (e) {
-      console.error(e);
+    } catch {
+      return null;
     }
   };
 
-  const handleAbort = async () => {
-    // Honestidad clínica: no se completó, regresa al Backlog sin culpa
-    await updateBatchStatus('BACKLOG');
+  const updateBatch = async (
+    newStatus: WashyBatchStatus,
+    metadataUpdates?: Partial<WashyBatchMetadata>,
+    eventType: 'STATE_CHANGE' | 'WEATHER_DELAY' = 'STATE_CHANGE',
+    extra?: { categoryId?: string; unsetMetadataKeys?: string[] }
+  ): Promise<boolean> => {
+    if (!batch || !id) return false;
+    setSaving(true);
+    setErrorMessage(null);
+
+    try {
+      const currentMeta = (batch.metadata ?? {}) as WashyBatchMetadata;
+      if (Platform.OS !== 'web' && currentMeta.pendingNotificationId) {
+        try {
+          await Notifications.cancelScheduledNotificationAsync(currentMeta.pendingNotificationId);
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      const unsetKeys = new Set<string>(extra?.unsetMetadataKeys ?? []);
+      if (!metadataUpdates || !('pendingNotificationId' in metadataUpdates)) {
+        unsetKeys.add('pendingNotificationId');
+      }
+
+      const sanitizedUpdates: Record<string, unknown> = {};
+      if (metadataUpdates) {
+        for (const [k, v] of Object.entries(metadataUpdates)) {
+          if (v === undefined) {
+            unsetKeys.add(k);
+          } else {
+            sanitizedUpdates[k] = v;
+          }
+        }
+      }
+
+      const updated = await updateBatchRemote(id, {
+        status: newStatus,
+        metadata: sanitizedUpdates,
+        unsetMetadataKeys: Array.from(unsetKeys),
+        categoryId: extra?.categoryId,
+        eventType,
+      });
+
+      setBatch(updated);
+      return true;
+    } catch (e) {
+      console.error('Error actualizando tanda:', e);
+      setErrorMessage('No pudimos guardar el cambio. Revisa tu conexión e intenta de nuevo.');
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const patchMetadata = async (metadataUpdates: Partial<WashyBatchMetadata>): Promise<boolean> => {
+    if (!batch || !id) return false;
+    setSaving(true);
+    setErrorMessage(null);
+    try {
+      const unsetMetadataKeys: string[] = [];
+      const sanitizedUpdates: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(metadataUpdates)) {
+        if (v === undefined) {
+          unsetMetadataKeys.push(k);
+        } else {
+          sanitizedUpdates[k] = v;
+        }
+      }
+      const updated = await updateBatchRemote(id, {
+        metadata: sanitizedUpdates,
+        unsetMetadataKeys,
+      });
+      setBatch(updated);
+      return true;
+    } catch (e) {
+      console.error('Error guardando detalle de tanda:', e);
+      setErrorMessage('No pudimos guardar tu elección. Intenta de nuevo.');
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSelectEnergy = async (energyLevel: EnergyLevel) => {
+    const ok = await patchMetadata({ energyLevel, lastStep: 'ANCHOR' });
+    if (ok) setFlowStep('ANCHOR');
+  };
+
+  const handleStepChange = async (next: RitualStep) => {
+    setFlowStep(next);
+    await patchMetadata({ lastStep: next });
+  };
+
+  const handleSaveLabel = async () => {
+    const trimmed = draftLabel.trim();
+    const ok = await patchMetadata({ label: trimmed || undefined });
+    if (ok) setEditingLabel(false);
+  };
+
+  const handleDefer = async () => {
+    const ok = await updateBatch('BACKLOG', { lastStep: flowStep });
+    if (ok) router.replace('/');
+  };
+
+  const startWashCycle = async (opts: {
+    categoryId?: string;
+    categoryName: string;
+    durationMins: number;
+    safeDefault?: boolean;
+  }) => {
+    setSaving(true);
+    setErrorMessage(null);
+    try {
+      const pushId = await scheduleNativeAlert(
+        'Lavadora terminada',
+        'Tu ropa está lista para colgar. Sácala del tambor para evitar olor a humedad.',
+        opts.durationMins * 60
+      );
+
+      const currentMeta = (batch?.metadata ?? {}) as WashyBatchMetadata;
+      const intentionType = currentMeta.intentionType ?? 'DEFERRED';
+      let initiationDelayMins: number | undefined;
+      if (intentionType !== 'IMMEDIATE' && batch?.createdAt) {
+        const intentionTime = new Date(currentMeta.calendarScheduledAt || batch.createdAt).getTime();
+        if (Number.isFinite(intentionTime)) {
+          initiationDelayMins = Math.max(0, Math.round((Date.now() - intentionTime) / MS_PER_MIN));
+        }
+      }
+
+      const nowMs = Date.now();
+      const ok = await updateBatch(
+        'WASHING',
+        {
+          pendingNotificationId: pushId,
+          categoryId: opts.categoryId,
+          categoryName: formatCategoryPlainName(opts.categoryName),
+          safeDefault: opts.safeDefault ?? false,
+          washStartedAt: nowMs,
+          expectedMachineFinishAt: nowMs + opts.durationMins * MS_PER_MIN,
+          machineFinishedAt: undefined,
+          needsHangingAlert: false,
+          naggingNotificationsSent: 0,
+          lastStep: 'WASHING',
+          ...(initiationDelayMins !== undefined ? { initiationDelayMins } : {}),
+        },
+        'STATE_CHANGE',
+        { categoryId: opts.categoryId, unsetMetadataKeys: ['machineFinishedAt'] }
+      );
+      if (ok) setFlowStep('WASHING');
+    } catch (e) {
+      console.error('Error iniciando lavado:', e);
+      setErrorMessage('No pudimos iniciar el ciclo. Revisa tu conexión e intenta de nuevo.');
+      setSaving(false);
+    }
+  };
+
+  const handleMarkWashFinished = async () => {
+    const finishedAt = Date.now();
+    const ok = await patchMetadata({
+      machineFinishedAt: finishedAt,
+      needsHangingAlert: true,
+      lastStep: 'HANGING',
+    });
+    if (ok) setFlowStep('HANGING');
+  };
+
+  const handleDeferHanging = async () => {
+    const currentMeta = (batch?.metadata ?? {}) as WashyBatchMetadata;
+    const finishedAt =
+      currentMeta.machineFinishedAt ?? currentMeta.expectedMachineFinishAt ?? Date.now();
+    await patchMetadata({
+      machineFinishedAt: finishedAt,
+      needsHangingAlert: true,
+      lastStep: 'HANGING',
+    });
     router.replace('/');
   };
 
-  if (loading) return <View style={styles.center}><ActivityIndicator size="large" color="#10b981" /></View>;
-  if (!batch) return <View style={styles.center}><Text style={styles.title}>Error: Tanda no encontrada</Text></View>;
+  const handleSosRinse = async () => {
+    const currentMeta = (batch?.metadata ?? {}) as WashyBatchMetadata;
+    await startWashCycle({
+      categoryId: currentMeta.categoryId,
+      categoryName: currentMeta.categoryName ?? 'Enjuague rápido',
+      durationMins: 15,
+      safeDefault: currentMeta.safeDefault,
+    });
+  };
 
-  const shortId = id.split('-')[0].toUpperCase();
+  const handleConfirmHung = async () => {
+    setSaving(true);
+    try {
+      const { dryingHours } = await fetchDryingEstimate();
+      const currentMeta = (batch?.metadata ?? {}) as WashyBatchMetadata;
+      const finishedRef = currentMeta.machineFinishedAt ?? currentMeta.expectedMachineFinishAt;
+      const hangingReactionMins =
+        typeof finishedRef === 'number'
+          ? Math.max(0, Math.round((Date.now() - finishedRef) / MS_PER_MIN))
+          : 0;
 
-  // Header compartido para los pasos
-  const StepHeader = () => (
-    <View style={styles.stepHeader}>
-      <Text style={styles.stepHeaderText}>TANDA #{shortId}</Text>
-      <View style={{ flexDirection: 'row', gap: 12 }}>
-        <Text style={styles.stepHeaderStat}>Backlog: <Text style={{ color: '#ffffff' }}>{backlogCount}</Text></Text>
-        <Text style={styles.stepHeaderStat}>WIP: <Text style={{ color: '#ffffff' }}>{wipCount}/2</Text></Text>
-      </View>
-    </View>
-  );
-
-  // ==========================================
-  // PANTALLAS DE LA MÁQUINA DE ESTADOS (FSM)
-  // ==========================================
-
-  if (flowStep === 'TIME_CHECK') {
-    return (
-      <View style={styles.container}>
-        <StepHeader />
-        <Text style={styles.title}>¿Cuánta energía tienes hoy?</Text>
-        <Text style={styles.subtitle}>Sé honesto, no hay respuestas incorrectas.</Text>
-        <View style={styles.buttonGroup}>
-          <PhysicalButton label="Baja (Solo lo urgente)" variant="secondary" onPress={() => setFlowStep('ANCHOR')} />
-          <PhysicalButton label="Media (Ritmo normal)" variant="primary" onPress={() => setFlowStep('ANCHOR')} />
-          <PhysicalButton label="Alta (A limpiar todo)" variant="secondary" onPress={() => setFlowStep('ANCHOR')} />
-        </View>
-        <PhysicalButton label="Mejor en otro momento" variant="danger" onPress={handleAbort} style={styles.abortBtn} />
-      </View>
-    );
-  }
-
-  if (flowStep === 'ANCHOR') {
-    return (
-      <View style={styles.container}>
-        <StepHeader />
-        <Text style={styles.title}>Ponte tus audífonos</Text>
-        <Text style={styles.subtitle}>Pon música o un podcast. Avísame cuando estés listo.</Text>
-        <View style={styles.buttonGroup}>
-          <PhysicalButton label="Listo, ya estoy en la zona" variant="primary" onPress={() => setFlowStep('CLASSIFICATION')} />
-          <PhysicalButton label="Atrás" variant="secondary" onPress={() => setFlowStep('TIME_CHECK')} />
-        </View>
-      </View>
-    );
-  }
-
-
-  if (flowStep === 'CLASSIFICATION') {
-    return (
-      <View style={styles.container}>
-        <StepHeader />
-        <Text style={styles.title}>Clasificación</Text>
-        <Text style={styles.subtitle}>¿Qué vas a meter a la lavadora?</Text>
-        <View style={styles.buttonGroup}>
-          {categoriesList.length > 0 ? categoriesList.map(cat => (
-            <PhysicalButton 
-              key={cat.id} 
-              label={cat.name} 
-              variant="secondary" 
-              onPress={async () => {
-                const { batchCategories, washRules } = require('washy-core/src/db/schema');
-                // Guardamos qué categoría eligió para esta tanda
-                await db.insert(batchCategories).values({
-                  batchId: id,
-                  categoryId: cat.id
-                }).onConflictDoNothing();
-                
-                // 1. Obtener la duración de la regla para el Timer "Live"
-                let durationMins = 30; // fallback
-                try {
-                  const ruleQuery = await db.select({ duration: washRules.baseDurationMins })
-                    .from(washRules).where(eq(washRules.id, cat.defaultWashRuleId)).limit(1);
-                  if (ruleQuery.length > 0 && ruleQuery[0].duration) {
-                    durationMins = ruleQuery[0].duration;
-                  }
-                } catch (e) {
-                  console.warn("No se pudo obtener la duración de la regla", e);
-                }
-
-                // 2. Programar Notificación Push a nivel OS (Temporizador Live)
-                const Notifications = require('expo-notifications');
-                const { status } = await Notifications.getPermissionsAsync();
-                let pushId = null;
-                
-                // Fallback para Web Local (Si el navegador bloquea las notificaciones push)
-                if (Platform.OS === 'web') {
-                  console.log(`[Web Mock] Simulando Push local en 5 segundos (Modo Prueba)...`);
-                  setTimeout(() => {
-                    if (typeof window !== 'undefined') {
-                      document.title = "🔴 ¡LAVADORA LISTA!";
-                      alert("¡Lavadora Terminada! 🌀\nTu ropa está lista para tender. ¡Rescátala del tambor!");
-                    }
-                  }, 5000); // 5 SEGUNDOS PARA PODER PROBARLO RÁPIDO
-                } else if (status === 'granted') {
-                  pushId = await Notifications.scheduleNotificationAsync({
-                    content: {
-                      title: "¡Lavadora Terminada! 🌀",
-                      body: "Tu ropa está lista para tender. ¡Rescátala del tambor!",
-                      sound: true,
-                      data: { batchId: id },
-                    },
-                    trigger: { seconds: durationMins * 60 },
-                  });
-                }
-
-                // 3. Calcular Initiation Delay (Procrastinación vs Intención)
-                let initiationDelayMins: number | null = null;
-                const intentionType = batch?.metadata?.intentionType || 'DEFERRED'; // Fallback
-                
-                if (intentionType === 'IMMEDIATE') {
-                  // Si fue un impulso espontáneo, no hubo procrastinación real aplicable.
-                  console.log(`[ML Log] Intención INMEDIATA. Ignorando métrica de Initiation Delay para no ensuciar el promedio.`);
-                } else if (batch?.createdAt) {
-                  // Si viene de Google Calendar, respetamos la hora bloqueada en la agenda. 
-                  // Si es manual (Anotar Intención), usamos la hora en la que se creó el ticket en Backlog.
-                  const intentionTimeStr = batch?.metadata?.calendarScheduledAt || batch.createdAt;
-                  const intentionTime = new Date(intentionTimeStr).getTime();
-                  
-                  // Si se adelantó al evento del calendario, el delay es 0
-                  initiationDelayMins = Math.max(0, Math.round((Date.now() - intentionTime) / 60000));
-                  console.log(`[ML Log] Initiation Delay (Agenda vs Arranque real): ${initiationDelayMins} minutos.`);
-                }
-
-                // 4. Físicamente arranca la lavadora
-                updateBatchStatus('WASHING', { 
-                  pendingNotificationId: pushId,
-                  expectedMachineFinishAt: Date.now() + (durationMins * 60000),
-                  ...(initiationDelayMins !== null && { initiationDelayMins }) // Solo se guarda si aplica
-                });
-                setFlowStep('WASHING');
-              }} 
-            />
-          )) : <ActivityIndicator size="large" color="#10b981" />}
-        </View>
-        <PhysicalButton label="Atrás" variant="secondary" onPress={() => setFlowStep('ANCHOR')} style={styles.abortBtn} />
-      </View>
-    );
-  }
-
-  if (flowStep === 'WASHING') {
-    return (
-      <View style={styles.container}>
-        <StepHeader />
-        <Text style={styles.title}>Lavadora en marcha 🌀</Text>
-        <Text style={styles.subtitle}>Zona Ciega: el motor está trabajando. Te avisaré cuando termine.</Text>
-        <View style={styles.buttonGroup}>
-          <PhysicalButton label="Simular fin de lavado" variant="primary" onPress={() => {
-            // El ciclo de lavado terminó, pero la ropa sigue adentro!
-            setFlowStep('HANGING');
-          }} />
-          <PhysicalButton label="Volver al Dashboard (Sigue lavando)" variant="secondary" onPress={() => router.replace('/')} />
-        </View>
-      </View>
-    );
-  }
-
-  // PASO CRÍTICO ANTI-AVOIDANCE: Transición física activa
-  if (flowStep === 'HANGING') {
-    return (
-      <View style={styles.container}>
-        <StepHeader />
-        <Text style={styles.title}>¡Lavado finalizado! 🧺</Text>
-        <Text style={styles.subtitle}>La ropa está húmeda dentro del tambor. Sacudida técnica y a colgar para evitar olor a humedad.</Text>
-        <View style={styles.buttonGroup}>
-          <PhysicalButton 
-            label="Ya colgué toda la tanda" 
-            variant="primary" 
-            onPress={async () => {
-              // 1. Calcular tiempo de secado estimado según el clima actual
-              const { fetchDryingEstimate } = require('../../src/shared/lib/weather');
-              const { dryingHours } = await fetchDryingEstimate();
-
-              // 2. Calcular Fricción Humana (ADHD Tax): ¿Cuánto tardó en pararse a sacar la ropa?
-              const expectedFinish = batch?.metadata?.expectedMachineFinishAt;
-              let hangingReactionMins = 0;
-              if (expectedFinish) {
-                // Si lo saca antes o exacto, es 0. Si se tarda, guardamos los minutos de inercia.
-                hangingReactionMins = Math.max(0, Math.round((Date.now() - expectedFinish) / 60000));
-                console.log(`[ML Log] Inercia Humana (Lavadora a Tendedero): ${hangingReactionMins} minutos de retraso.`);
-              }
-
-              // 3. Programar Alerta de Secado Dinámica
-              const Notifications = require('expo-notifications');
-              const { status } = await Notifications.getPermissionsAsync();
-              let pushId = null;
-
-              if (Platform.OS === 'web') {
-                console.log(`[Web Mock] Simulando Push local de Secado en 5 segundos (Modo Prueba)...`);
-                setTimeout(() => {
-                  if (typeof window !== 'undefined') {
-                    document.title = "🔴 ¡ROPA SECA!";
-                    alert("¡Secado Completo! ☀️\nTu ropa ya debe estar seca según el clima de hoy. ¡Métela antes de que caiga el sereno!");
-                  }
-                }, 5000); // 5 SEGUNDOS PARA PODER PROBARLO RÁPIDO
-              } else if (status === 'granted') {
-                pushId = await Notifications.scheduleNotificationAsync({
-                  content: {
-                    title: "¡Secado Completo! ☀️",
-                    body: "Tu ropa ya debe estar seca según el clima de hoy. ¡Métela antes de que caiga el sereno!",
-                    sound: true,
-                    data: { batchId: id },
-                  },
-                  trigger: { seconds: dryingHours * 60 * 60 },
-                });
-              }
-
-              // 4. Físicamente la ropa está en la cuerda y la lavadora queda libre
-              updateBatchStatus('DRYING', { 
-                pendingNotificationId: pushId,
-                dryingStartedAt: Date.now(),
-                estimatedDryingMins: dryingHours * 60,
-                humanFrictionHangingMins: hangingReactionMins
-              });
-              setFlowStep('DRYING');
-            }} 
-          />
-          <PhysicalButton 
-            label="Dejar en lavadora (Aviso: Se queda mojada)" 
-            variant="secondary" 
-            onPress={() => router.replace('/')} 
-          />
-        </View>
-      </View>
-    );
-  }
-
-  // PASO PASIVO: Secado real en tendedero
-  if (flowStep === 'DRYING') {
-    return (
-      <View style={styles.container}>
-        <StepHeader />
-        <Text style={styles.title}>Secándose al Sol ☀️</Text>
-        <Text style={styles.subtitle}>La ropa ya está colgada. El tendedero está ocupado, pero la lavadora está libre.</Text>
-        <View style={styles.buttonGroup}>
-          <PhysicalButton 
-            label="Ya descolgué y subí al cuarto 🧺" 
-            variant="primary" 
-            onPress={() => {
-              // 1. Calcular tiempo real de secado con filtro de anomalías (Anti-trampas)
-              const dryingStartedAt = batch?.metadata?.dryingStartedAt;
-              const estimatedDryingMins = batch?.metadata?.estimatedDryingMins || (4 * 60);
-              let mlDryingMinutes = estimatedDryingMins; // Default a estandar por si falla
-              
-              if (dryingStartedAt) {
-                const realMinutes = Math.round((Date.now() - dryingStartedAt) / 60000);
-                
-                // Filtro de Anomalías: 
-                // Si tardó menos de 30 mins (dio clics rápidos) o tardó más de 3 veces el tiempo esperado (se le olvidó la app)
-                if (realMinutes < 30) {
-                  console.log(`[ML Log] ⚠️ Anomalía (Speedrun de ${realMinutes}m). Ignorando tiempo real, guardando estimado: ${estimatedDryingMins}m`);
-                  mlDryingMinutes = estimatedDryingMins;
-                } else if (realMinutes > estimatedDryingMins * 3) {
-                  console.log(`[ML Log] ⚠️ Anomalía (Olvido de ${realMinutes}m). Ignorando tiempo real, guardando estimado: ${estimatedDryingMins}m`);
-                  mlDryingMinutes = estimatedDryingMins;
-                } else {
-                  console.log(`[ML Log] ✅ Tiempo real válido registrado: ${realMinutes} minutos.`);
-                  mlDryingMinutes = realMinutes;
-                }
-              }
-
-              // 2. Físicamente: libera el tendedero y la ropa entra al cuarto
-              updateBatchStatus('READY_TO_FOLD', { 
-                realDryingMinutes: mlDryingMinutes,
-                isAnomalyFiltered: mlDryingMinutes !== (Math.round((Date.now() - dryingStartedAt) / 60000)),
-                dryingFinishedAt: Date.now() 
-              });
-              setFlowStep('CLOSURE');
-            }} 
-          />
-          <PhysicalButton label="Volver al Dashboard (Dejar secar)" variant="secondary" onPress={() => router.replace('/')} />
-        </View>
-      </View>
-    );
-  }
-
-  // FASE ACTIVA 2B: Doblar y Guardar (Primero se elige la Meta, luego se ejecuta la Acción y se Registra)
-  if (flowStep === 'CLOSURE') {
-    const handleGoalSelect = async (goal: 'MINI' | 'PLUS' | 'ELITE') => {
-      setClosureGoal(goal);
-      // Silenciosamente guardamos a qué hora empezó a doblar para medir el tiempo de ejecución
-      try {
-        const newMeta = { ...(batch?.metadata || {}), foldingStartedAt: Date.now(), closureGoal: goal };
-        await db.update(batches).set({ metadata: newMeta }).where(eq(batches.id, id));
-        setBatch({ ...batch, metadata: newMeta });
-      } catch(e) {}
-    };
-
-    // PASO 1: Elegir la Meta de Cierre (Intención)
-    if (!closureGoal) {
-      return (
-        <View style={styles.container}>
-        <StepHeader />
-          <Text style={styles.title}>Ropa en el cuarto ✨</Text>
-          <Text style={styles.subtitle}>El tendedero ya está libre. Elige tu meta honesta para doblar hoy:</Text>
-
-          <View style={styles.buttonGroup}>
-            <PhysicalButton 
-              label="🔹 Mini: Doblado express (1 pliegue a la silla)" 
-              variant="secondary" 
-              onPress={() => handleGoalSelect('MINI')} 
-            />
-            <PhysicalButton 
-              label="🔸 Plus: Doblar solo lo urgente / visible" 
-              variant="secondary" 
-              onPress={() => handleGoalSelect('PLUS')} 
-            />
-            <PhysicalButton 
-              label="⭐ Elite: Todo doblado y al clóset" 
-              variant="primary" 
-              onPress={() => handleGoalSelect('ELITE')} 
-            />
-            <PhysicalButton 
-              label="Doblar más tarde (Volver al Dashboard)" 
-              variant="secondary" 
-              onPress={() => router.replace('/')} 
-            />
-          </View>
-        </View>
+      const pushId = await scheduleNativeAlert(
+        'Secado completo',
+        'Tu ropa ya debería estar seca según el clima de hoy.',
+        dryingHours * 60 * 60
       );
+
+      const ok = await updateBatch(
+        'DRYING',
+        {
+          pendingNotificationId: pushId,
+          dryingStartedAt: Date.now(),
+          estimatedDryingMins: dryingHours * 60,
+          humanFrictionHangingMins: hangingReactionMins,
+          needsHangingAlert: false,
+          machineFinishedAt: undefined,
+          lastStep: 'DRYING',
+        },
+        'STATE_CHANGE',
+        { unsetMetadataKeys: ['machineFinishedAt'] }
+      );
+      if (ok) setFlowStep('DRYING');
+    } catch (e) {
+      console.error('Error confirmando tendido:', e);
+      setErrorMessage('No pudimos pasar la tanda a secado. Intenta de nuevo.');
+      setSaving(false);
+    }
+  };
+
+  const handleDelayRain = async () => {
+    const currentMeta = (batch?.metadata ?? {}) as WashyBatchMetadata;
+    const prevMins = currentMeta.estimatedDryingMins ?? 240;
+    const nextMins = prevMins + 120;
+    await updateBatch('DRYING', { estimatedDryingMins: nextMins }, 'WEATHER_DELAY');
+  };
+
+  const handleConfirmUnloaded = async () => {
+    const currentMeta = (batch?.metadata ?? {}) as WashyBatchMetadata;
+    const dryingStartedAt = currentMeta.dryingStartedAt;
+    const estimatedDryingMins = currentMeta.estimatedDryingMins ?? 240;
+    let realDryingMinutes = estimatedDryingMins;
+    let isAnomalyFiltered = false;
+
+    if (typeof dryingStartedAt === 'number') {
+      const rawMins = Math.round((Date.now() - dryingStartedAt) / MS_PER_MIN);
+      if (rawMins < 30 || rawMins > estimatedDryingMins * 3) {
+        realDryingMinutes = estimatedDryingMins;
+        isAnomalyFiltered = true;
+      } else {
+        realDryingMinutes = rawMins;
+      }
     }
 
-    // PASO 2: Ejecución de la Acción (Ponte audífonos, dobla y registra solo cuando tus manos terminen)
-    const goalTitle = 
-      closureGoal === 'MINI' ? '🔹 Meta Mini: Doblado Express' :
-      closureGoal === 'PLUS' ? '🔸 Meta Plus: Lo Urgente' :
-      '⭐ Meta Elite: Clóset Completo';
+    const ok = await updateBatch('READY_TO_FOLD', {
+      realDryingMinutes,
+      isAnomalyFiltered,
+      dryingFinishedAt: Date.now(),
+      lastStep: 'CLOSURE',
+    });
+    if (ok) setFlowStep('CLOSURE');
+  };
 
-    const goalDesc = 
-      closureGoal === 'MINI' ? 'Dobla cada prenda a la mitad (un pliegue rápido) y apílala en la silla limpia o cama. ¡Toma 2 minutos!' :
-      closureGoal === 'PLUS' ? 'Dobla solo las 3-5 prendas que vas a usar esta semana. El resto déjalo apilado prolijo.' :
-      'Dobla cada prenda y colócala en sus 4 estanterías correspondientes en el clóset.';
+  const handleSelectClosureGoal = async (goal: ClosureGoal) => {
+    setClosureGoal(goal);
+    await patchMetadata({ foldingStartedAt: Date.now(), closureGoal: goal });
+  };
 
+  const handleCompleteClosure = async () => {
+    const currentMeta = (batch?.metadata ?? {}) as WashyBatchMetadata;
+    const foldingStartedAt = currentMeta.foldingStartedAt;
+    const humanFrictionFoldingMins =
+      typeof foldingStartedAt === 'number'
+        ? Math.max(0, Math.round((Date.now() - foldingStartedAt) / MS_PER_MIN))
+        : 0;
+    const ok = await updateBatch('DONE', { humanFrictionFoldingMins, lastStep: 'DONE' });
+    if (ok) {
+      setCanStartAnother(true);
+      setFlowStep('DONE');
+    }
+  };
+
+  const handleSaveSoak = async (soakingLocation: SoakingLocation) => {
+    const expectedSoakFinishAt = Date.now() + 8 * 60 * MS_PER_MIN;
+    const ok = await updateBatch('SOAKING', {
+      soakingLocation,
+      expectedSoakFinishAt,
+      lastStep: 'SOAKING',
+    });
+    if (ok) router.replace('/');
+  };
+
+  const backButton = (
+    <IconButton
+      variant="ghost"
+      accessibilityLabel="Volver al inicio"
+      onPress={() => router.replace('/')}
+      icon={<ChevronLeft size={iconTokens.lg} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
+    />
+  );
+
+  if (loading) {
     return (
-      <View style={styles.container}>
-        <StepHeader />
-        <Text style={styles.title}>{goalTitle}</Text>
-        <Text style={styles.subtitle}>🎧 Ponte audífonos con música o un podcast para vencer el tedio del movimiento repetitivo.</Text>
-        
-        <View style={{ backgroundColor: '#262626', padding: 20, borderRadius: 16, marginBottom: 32 }}>
-          <Text style={{ color: '#10b981', fontWeight: 'bold', fontSize: 16, marginBottom: 8 }}>Definición de Hecho (DoD):</Text>
-          <Text style={{ color: '#e5e5e5', fontSize: 16, lineHeight: 22 }}>{goalDesc}</Text>
+      <RitualScreenShell title="Ritual de lavado" leftAction={backButton}>
+        <View style={styles.center}>
+          <ActivityIndicator size="large" color={colors.accent} />
         </View>
-
-        <View style={styles.buttonGroup}>
-          <PhysicalButton 
-            label="¡Listo, ya terminé de doblar! 🎉" 
-            variant="primary" 
-            onPress={() => {
-              // 1. Calcular el tiempo real de ejecución del doblado
-              const foldingStartedAt = batch?.metadata?.foldingStartedAt;
-              let humanFrictionFoldingMins = 0;
-              if (foldingStartedAt) {
-                humanFrictionFoldingMins = Math.max(0, Math.round((Date.now() - foldingStartedAt) / 60000));
-                console.log(`[ML Log] Velocidad de ejecución (Doblado): ${humanFrictionFoldingMins} minutos.`);
-              }
-
-              // 2. Ahora sí: la acción física fue completada en el mundo real. Registramos en la BD.
-              updateBatchStatus('DONE', { humanFrictionFoldingMins });
-              setFlowStep('DONE' as any);
-            }} 
-          />
-          <PhysicalButton 
-            label="Cambiar meta de cierre" 
-            variant="secondary" 
-            onPress={() => setClosureGoal(null)} 
-          />
-        </View>
-      </View>
+      </RitualScreenShell>
     );
   }
 
-  if (flowStep === ('DONE' as any)) {
+  if (!batch) {
     return (
-      <View style={styles.container}>
-        <StepHeader />
-        <Text style={styles.title}>¡Ritual Completado! 🎉</Text>
-        <Text style={styles.subtitle}>Un paso más hacia el orden sin culpa. Disfruta tu ropa limpia.</Text>
-        <View style={styles.buttonGroup}>
-          <PhysicalButton label="Volver al Dashboard" variant="primary" onPress={() => router.replace('/')} />
-          <PhysicalButton label="Iniciar Nueva Tanda" variant="secondary" onPress={() => router.replace('/batch/new')} />
-        </View>
-      </View>
+      <RitualScreenShell title="Ritual de lavado" leftAction={backButton}>
+        <InlineNotice
+          tone="error"
+          title="No encontramos esta tanda"
+          message={errorMessage ?? 'Es posible que haya sido cerrada o eliminada.'}
+          onRetry={errorMessage ? loadData : undefined}
+        />
+        <PhysicalButton label="Volver al inicio" variant="primary" onPress={() => router.replace('/')} />
+      </RitualScreenShell>
     );
   }
 
-  return null;
+  const meta = (batch.metadata ?? {}) as WashyBatchMetadata;
+  const estimatedDryingFinishAt =
+    typeof meta.dryingStartedAt === 'number'
+      ? meta.dryingStartedAt + (meta.estimatedDryingMins ?? 240) * MS_PER_MIN
+      : undefined;
+
+  const contextTitle =
+    (meta.label && meta.label.trim().length > 0 ? meta.label.trim() : null) ??
+    (meta.categoryName ? formatCategoryPlainName(meta.categoryName) : null) ??
+    'Nueva tanda';
+
+  return (
+    <RitualScreenShell title="Ritual de lavado" leftAction={backButton}>
+      <View
+        style={[
+          styles.contextBar,
+          {
+            backgroundColor: colors.surface,
+            borderColor: colors.borderSubtle,
+          },
+        ]}
+      >
+        {editingLabel ? (
+          <View style={styles.editLabelRow}>
+            <TextInput
+              value={draftLabel}
+              onChangeText={setDraftLabel}
+              placeholder="Ej. Ropa del gym, sábanas..."
+              placeholderTextColor={colors.muted}
+              accessibilityLabel="Nombre de la tanda"
+              autoFocus
+              style={[
+                typography.body,
+                styles.labelInput,
+                {
+                  backgroundColor: colors.surfaceElevated,
+                  borderColor: colors.borderInteractive,
+                  color: colors.ink,
+                },
+              ]}
+            />
+            <PhysicalButton
+              label="Guardar"
+              variant="secondary"
+              size="compact"
+              loading={saving}
+              onPress={handleSaveLabel}
+            />
+          </View>
+        ) : (
+          <View style={styles.contextHeader}>
+            <View style={styles.contextInfo}>
+              <View style={styles.contextTitleRow}>
+                <StatusPill label={batchCode} tone="neutral" />
+                <Text style={[typography.label, { color: colors.ink }]}>{contextTitle}</Text>
+              </View>
+              <StatusPill
+                label={formatBatchRailLabel(batch.status, meta.soakingLocation)}
+                tone={meta.needsHangingAlert ? 'alert' : 'neutral'}
+              />
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Nombrar o editar nombre de la tanda"
+              onPress={() => {
+                setDraftLabel(meta.label ?? '');
+                setEditingLabel(true);
+              }}
+              style={[
+                styles.editBtn,
+                {
+                  backgroundColor: colors.surfaceElevated,
+                  borderColor: colors.borderInteractive,
+                },
+              ]}
+            >
+              <Pencil size={iconTokens.sm} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />
+              <Text style={[typography.meta, { color: colors.ink }]}>
+                {meta.label ? 'Editar' : 'Nombrar'}
+              </Text>
+            </Pressable>
+          </View>
+        )}
+      </View>
+
+      {errorMessage ? (
+        <InlineNotice
+          tone="error"
+          message={errorMessage}
+          onRetry={loadData}
+          onDismiss={() => setErrorMessage(null)}
+        />
+      ) : null}
+
+      {flowStep === 'TIME_CHECK' ? (
+        <TimeCheckStep saving={saving} onSelectEnergy={handleSelectEnergy} onDefer={handleDefer} />
+      ) : null}
+
+      {flowStep === 'ANCHOR' ? (
+        <AnchorStep
+          onNext={() => handleStepChange('CLASSIFICATION')}
+          onBack={() => handleStepChange('TIME_CHECK')}
+        />
+      ) : null}
+
+      {flowStep === 'CLASSIFICATION' ? (
+        <ClassificationStep
+          categories={categoriesList}
+          loading={categoriesLoading}
+          saving={saving}
+          semaphoreColor={semaphoreColor}
+          onSelectCategory={(cat) =>
+            startWashCycle({
+              categoryId: cat.id,
+              categoryName: cat.name,
+              durationMins: cat.durationMins,
+            })
+          }
+          onUseSafeDefault={() =>
+            startWashCycle({
+              categoryName: 'Opción segura (Delicado)',
+              durationMins: 20,
+              safeDefault: true,
+            })
+          }
+          onGoToSoaking={() => handleStepChange('SOAKING')}
+          onBack={() => handleStepChange('ANCHOR')}
+        />
+      ) : null}
+
+      {flowStep === 'SOAKING' ? (
+        <SoakingStep
+          initialLocation={meta.soakingLocation ?? 'WASHER'}
+          saving={saving}
+          onSaveSoak={handleSaveSoak}
+          onStartWashing={() => setFlowStep('CLASSIFICATION')}
+          onBackDashboard={() => router.replace('/')}
+        />
+      ) : null}
+
+      {flowStep === 'WASHING' ? (
+        <WashingStep
+          categoryLabel={
+            meta.categoryName && formatCategoryPlainName(meta.categoryName) !== contextTitle
+              ? formatCategoryPlainName(meta.categoryName)
+              : undefined
+          }
+          expectedFinishAt={meta.expectedMachineFinishAt}
+          saving={saving}
+          onMarkFinished={handleMarkWashFinished}
+          onBackDashboard={() => router.replace('/')}
+        />
+      ) : null}
+
+      {flowStep === 'HANGING' ? (
+        <HangingStep
+          finishedAtMs={meta.machineFinishedAt ?? meta.expectedMachineFinishAt}
+          saving={saving}
+          onConfirmHung={handleConfirmHung}
+          onSosRinse={handleSosRinse}
+          onDeferHanging={handleDeferHanging}
+        />
+      ) : null}
+
+      {flowStep === 'DRYING' ? (
+        <DryingStep
+          categoryLabel={
+            meta.categoryName && formatCategoryPlainName(meta.categoryName) !== contextTitle
+              ? formatCategoryPlainName(meta.categoryName)
+              : undefined
+          }
+          estimatedFinishAt={estimatedDryingFinishAt}
+          saving={saving}
+          onConfirmUnloaded={handleConfirmUnloaded}
+          onDelayRain={handleDelayRain}
+          onBackDashboard={() => router.replace('/')}
+        />
+      ) : null}
+
+      {flowStep === 'CLOSURE' ? (
+        <ClosureStep
+          energyLevel={meta.energyLevel}
+          selectedGoal={closureGoal}
+          showChairPrompt={showChairPrompt}
+          saving={saving}
+          onSelectGoal={handleSelectClosureGoal}
+          onChangeGoal={() => setClosureGoal(null)}
+          onComplete={handleCompleteClosure}
+          onDefer={() => router.replace('/')}
+        />
+      ) : null}
+
+      {flowStep === 'DONE' ? (
+        <DoneStep
+          canStartAnother={canStartAnother}
+          onBackDashboard={() => router.replace('/')}
+          onStartNew={() => router.replace('/batch/new')}
+        />
+      ) : null}
+    </RitualScreenShell>
+  );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#171717', padding: 24, justifyContent: 'center' },
-  center: { flex: 1, backgroundColor: '#171717', justifyContent: 'center', alignItems: 'center' },
-  
-  stepHeader: {
-    position: 'absolute',
-    top: 40,
-    left: 0,
-    right: 0,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    borderBottomWidth: 1,
-    borderBottomColor: '#262626',
-    paddingBottom: 16,
-    paddingHorizontal: 24,
+  center: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: spacing.xxxl,
   },
-  stepHeaderText: { color: '#737373', fontSize: 14, fontWeight: 'bold' },
-  stepHeaderStat: { color: '#737373', fontSize: 14, fontWeight: 'bold' },
-
-  title: { color: '#ffffff', fontSize: 32, fontWeight: 'bold', marginBottom: 12, textAlign: 'center', marginTop: 40 },
-  subtitle: { color: '#a3a3a3', fontSize: 18, marginBottom: 48, textAlign: 'center' },
-  buttonGroup: { gap: 16 },
-  abortBtn: { marginTop: 32 }
+  contextBar: {
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    padding: spacing.md,
+  },
+  contextHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+  },
+  contextInfo: {
+    flex: 1,
+    gap: spacing.xs,
+  },
+  contextTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  editBtn: {
+    minHeight: layout.hitboxMin,
+    paddingHorizontal: spacing.md,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  editLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  labelInput: {
+    flex: 1,
+    minHeight: layout.hitboxMin,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+  },
 });

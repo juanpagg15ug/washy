@@ -7,23 +7,21 @@
     "start": "expo start",
     "web": "expo start --web",
     "android": "expo start --android",
-    "ios": "expo start --ios"
+    "ios": "expo start --ios",
+    "typecheck": "tsc --noEmit",
+    "build": "expo export --platform web",
+    "test:a11y": "playwright test"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.3",
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.66.1",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.7",
-    "autoprefixer": "^10.5.5",
-    "postcss": "^8.5.28",
-    "tailwindcss": "^4.3.3",
     "typescript": "~6.0.2"
   },
   "dependencies": {
     "@expo/metro-runtime": "^57.0.15",
-    "@libsql/client": "^0.18.0",
     "@types/uuid": "^11.0.0",
-    "dotenv": "^17.4.2",
-    "drizzle-orm": "^0.45.2",
     "expo": "~57.0.20",
     "expo-notifications": "~57.0.0",
     "expo-router": "^57.0.19",

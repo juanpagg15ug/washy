@@ -1,72 +1,110 @@
-import React, { useEffect } from 'react';
-import { View, ActivityIndicator, StyleSheet } from 'react-native';
+import React, { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, StyleSheet, View } from 'react-native';
 import { useRouter } from 'expo-router';
-import { db } from '../../src/shared/lib/db';
-import { batches, batchEvents } from 'washy-core/src/db/schema';
+import { ChevronLeft } from 'lucide-react';
+import {
+  countActiveWip,
+  isWasherOccupied,
+  type ReconcilableBatchMetadata,
+} from 'washy-core/src/rules/reconciliation';
+import { IconButton, InlineNotice, PhysicalButton, RitualScreenShell } from '../../src/components/ui';
+import { ApiError, createBatch, fetchBootstrap } from '../../src/shared/lib/api';
+import { useTheme } from '../../src/shared/theme/ThemeProvider';
+import { iconTokens, spacing } from '../../src/shared/theme/tokens';
 
 export default function NewBatchScreen() {
   const router = useRouter();
+  const { colors } = useTheme();
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    async function initBatch() {
-      try {
-        // 1. Buscar si ya hay algo en el Backlog (consumir en lugar de duplicar)
-        // const existingBacklog = await db.select().from(batches).where(eq(batches.status, 'BACKLOG'));
-        // Mock de web no soporta bien eq/where complejo para selects específicos,
-        // Haremos un select general y filtraremos en memoria para asegurar compatibilidad web/nativa:
-        const allBatches = await db.select().from(batches);
-        const existingBacklog = allBatches.filter((b: any) => b.status === 'BACKLOG');
+  const initBatch = useCallback(async () => {
+    setErrorMessage(null);
+    try {
+      const { batches: allBatches } = await fetchBootstrap();
 
-        let targetBatchId;
-
-        if (existingBacklog && existingBacklog.length > 0) {
-          // Tomar el más antiguo o de mayor prioridad (Triage simplificado)
-          targetBatchId = existingBacklog[0].id;
-          console.log('Consumiendo tanda existente del backlog:', targetBatchId);
-        } else {
-          // 2. Si no hay backlog, creamos una nueva tanda "on the fly"
-          targetBatchId = crypto.randomUUID();
-          
-          await db.insert(batches).values({
-            id: targetBatchId,
-            status: 'BACKLOG', 
-            priorityScore: 0,
-            createdAt: new Date(),
-            metadata: { intentionType: 'IMMEDIATE' }
-          });
-          
-          await db.insert(batchEvents).values({
-            id: crypto.randomUUID(),
-            batchId: targetBatchId,
-            eventType: 'STATE_CHANGE',
-            toStatus: 'BACKLOG',
-            createdAt: new Date(),
-          });
-          console.log('Creada nueva tanda:', targetBatchId);
-        }
-
-        // Saltamos a la máquina de estados con el Batch ID (nuevo o existente)
-        router.replace(`/batch/${targetBatchId}`);
-      } catch (e) {
-        console.error('Error inicializando tanda:', e);
+      const activeCount = countActiveWip(allBatches);
+      const washerBusy = isWasherOccupied(
+        allBatches.map((b) => ({
+          status: b.status,
+          metadata: (b.metadata ?? null) as ReconcilableBatchMetadata | null,
+        }))
+      );
+      if (activeCount >= 2 || washerBusy) {
         router.replace('/');
+        return;
       }
+
+      const existingBacklog = allBatches
+        .filter((b) => b.status === 'BACKLOG')
+        .sort((a, b) => {
+          const pDiff = (b.priorityScore ?? 0) - (a.priorityScore ?? 0);
+          if (pDiff !== 0) return pDiff;
+          return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+        });
+
+      let targetBatchId: string;
+
+      if (existingBacklog.length > 0) {
+        targetBatchId = existingBacklog[0].id;
+      } else {
+        const created = await createBatch({
+          status: 'BACKLOG',
+          priorityScore: 0,
+          enforceWipGuard: true,
+          metadata: { intentionType: 'IMMEDIATE', lastStep: 'TIME_CHECK' },
+        });
+        targetBatchId = created.id;
+      }
+
+      router.replace(`/batch/${targetBatchId}`);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        router.replace('/');
+        return;
+      }
+      console.error('Error inicializando tanda:', e);
+      setErrorMessage('No pudimos preparar la tanda. Revisa tu conexión e intenta de nuevo.');
     }
-    initBatch();
   }, [router]);
 
+  useEffect(() => {
+    initBatch();
+  }, [initBatch]);
+
   return (
-    <View style={styles.container}>
-      <ActivityIndicator size="large" color="#10b981" />
-    </View>
+    <RitualScreenShell
+      title="Preparando ritual"
+      leftAction={
+        <IconButton
+          variant="ghost"
+          accessibilityLabel="Volver al inicio"
+          onPress={() => router.replace('/')}
+          icon={<ChevronLeft size={iconTokens.lg} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
+        />
+      }
+    >
+      {errorMessage ? (
+        <View style={styles.errorBlock}>
+          <InlineNotice tone="error" message={errorMessage} onRetry={initBatch} />
+          <PhysicalButton label="Volver al inicio" variant="secondary" onPress={() => router.replace('/')} />
+        </View>
+      ) : (
+        <View style={styles.center}>
+          <ActivityIndicator size="large" color={colors.accent} />
+        </View>
+      )}
+    </RitualScreenShell>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  center: {
     flex: 1,
-    backgroundColor: '#171717',
     alignItems: 'center',
     justifyContent: 'center',
-  }
+    paddingVertical: spacing.xxxl,
+  },
+  errorBlock: {
+    gap: spacing.lg,
+  },
 });
