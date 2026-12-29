@@ -32,21 +32,31 @@ function nextBatchSeq(batches) {
  */
 async function installAuditApi(page, options = {}) {
   const authRequired = Boolean(options.authRequired);
-  const authenticated = options.authenticated ?? !authRequired;
-  const user = authenticated
-    ? { id: 'qa-user', email: authRequired ? 'qa@example.com' : null, name: 'Usuario QA' }
-    : null;
+  let authenticated = options.authenticated ?? !authRequired;
+  const user = () =>
+    authenticated
+      ? { id: 'qa-user', email: authRequired ? 'qa@example.com' : null, name: 'Usuario QA' }
+      : null;
+
+  const failOncePaths = new Set(Array.isArray(options.failOncePaths) ? options.failOncePaths : []);
+  const initialBatches = Array.isArray(options.initialBatches)
+    ? options.initialBatches.map((b) => ({
+        ...b,
+        metadata: b.metadata ? { ...b.metadata } : {},
+      }))
+    : [];
 
   const state = {
-    batches: [],
+    batches: initialBatches,
     batchCategories: [],
     settings: {
-      userId: user ? user.id : 'qa-user',
+      userId: 'qa-user',
       defaultWasherMins: 30,
       autoDoneDaysThreshold: 3,
       naggingProfile: 'MEDIUM',
+      ...(options.initialSettings ?? {}),
     },
-    seq: 0,
+    seq: initialBatches.length,
   };
 
   await page.route('**/api/**', async (route) => {
@@ -54,6 +64,12 @@ async function installAuditApi(page, options = {}) {
     const method = req.method().toUpperCase();
     const url = new URL(req.url());
     const pathname = url.pathname;
+
+    if (failOncePaths.has(pathname)) {
+      failOncePaths.delete(pathname);
+      await route.fulfill({ status: 500, json: { error: 'SIMULATED_ERROR' } });
+      return;
+    }
 
     if (method === 'GET' && pathname === '/api/health') {
       await route.fulfill({
@@ -66,8 +82,14 @@ async function installAuditApi(page, options = {}) {
     if (method === 'GET' && pathname === '/api/auth/me') {
       await route.fulfill({
         status: 200,
-        json: { authRequired, authenticated, user },
+        json: { authRequired, authenticated, user: user() },
       });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/logout') {
+      authenticated = false;
+      await route.fulfill({ status: 200, json: { ok: true } });
       return;
     }
 
@@ -120,7 +142,7 @@ async function installAuditApi(page, options = {}) {
         id,
         status: body.status ?? 'BACKLOG',
         priorityScore: typeof body.priorityScore === 'number' ? body.priorityScore : 0,
-        ownerId: user?.id ?? 'qa-user',
+        ownerId: 'qa-user',
         handlerId: null,
         createdAt: new Date().toISOString(),
         metadata: incomingMeta,

@@ -102,7 +102,7 @@ export function formatNaggingProfileLabel(profile: string): ProfileCopy {
  */
 export function formatCategoryPlainName(name: string): string {
   const plain = name.replace(/^[\p{Extended_Pictographic}\uFE0F\u200D\s]+/u, '').trim();
-  const category = plain.split(/[ (]/)[0].toLowerCase();
+  const category = (plain.split(/[ (]/)[0] ?? '').toLowerCase();
   const labels: Record<string, string> = {
     armor: 'Ropa resistente',
     soft: 'Ropa suave',

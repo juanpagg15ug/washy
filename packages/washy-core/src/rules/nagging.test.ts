@@ -29,4 +29,21 @@ describe('Nagging Engine (Washy Core)', () => {
     expect(critical.title).toContain('⚠️ PELIGRO');
     expect(critical.repeatIntervalMins).toBe(15);
   });
+
+  it('el perfil MEDIUM se silencia al llegar a 90 minutos o 3 notificaciones enviadas', () => {
+    expect(getNaggingDecision('MEDIUM', 90, 1).shouldNotify).toBe(false);
+    expect(getNaggingDecision('MEDIUM', 50, 3).shouldNotify).toBe(false);
+  });
+
+  it('el perfil HARD cubre INFO (0m), WARNING (15-44m) y CRITICAL (>=45m) cada 15 min', () => {
+    const info = getNaggingDecision('HARD', 0, 0);
+    expect(info.shouldNotify).toBe(true);
+    expect(info.severity).toBe('INFO');
+    expect(info.repeatIntervalMins).toBe(15);
+
+    const warn = getNaggingDecision('HARD', 20, 1);
+    expect(warn.shouldNotify).toBe(true);
+    expect(warn.severity).toBe('WARNING');
+    expect(warn.repeatIntervalMins).toBe(15);
+  });
 });

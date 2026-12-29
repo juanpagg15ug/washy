@@ -162,4 +162,73 @@ describe('Reconciliation Engine (Washy Core)', () => {
       ])
     ).toBe(2);
   });
+
+  it('NUNCA auto-cierra tandas en DRYING ni en READY_TO_FOLD antes del umbral', () => {
+    const nowMs = Date.now();
+    expect(
+      evaluateBatchReconciliation({
+        batch: {
+          id: 'b-dry',
+          status: 'DRYING',
+          createdAt: new Date(nowMs - 10 * DAY),
+          metadata: { dryingStartedAt: nowMs - 5 * DAY, estimatedDryingMins: 180 },
+        },
+        nowMs,
+        durationMins: 30,
+        naggingProfile: 'HARD',
+        autoDoneDaysThreshold: 3,
+      })
+    ).toEqual({ action: 'NONE', nextStatus: null });
+
+    expect(
+      evaluateBatchReconciliation({
+        batch: {
+          id: 'b-chair-early',
+          status: 'READY_TO_FOLD',
+          createdAt: new Date(nowMs - 10 * DAY),
+          metadata: { dryingFinishedAt: nowMs - 2 * DAY - 23 * 60 * MIN },
+        },
+        nowMs,
+        durationMins: 30,
+        naggingProfile: 'MEDIUM',
+        autoDoneDaysThreshold: 3,
+      })
+    ).toEqual({ action: 'NONE', nextStatus: null });
+  });
+
+  it('no notifica SOAKING sin expectedSoakFinishAt y usa washStartedAt + durationMins en WASHING sin estimación', () => {
+    const nowMs = Date.now();
+    expect(
+      evaluateBatchReconciliation({
+        batch: {
+          id: 'b-soak-no-ts',
+          status: 'SOAKING',
+          createdAt: new Date(nowMs - 12 * 60 * MIN),
+          metadata: { soakingLocation: 'BUCKET' },
+        },
+        nowMs,
+        durationMins: 30,
+        naggingProfile: 'HARD',
+        autoDoneDaysThreshold: 3,
+      })
+    ).toEqual({ action: 'NONE', nextStatus: null });
+
+    const washingFallback = evaluateBatchReconciliation({
+      batch: {
+        id: 'b-wash-fallback',
+        status: 'WASHING',
+        createdAt: new Date(nowMs - 2 * DAY),
+        metadata: { washStartedAt: nowMs - 40 * MIN },
+      },
+      nowMs,
+      durationMins: 30,
+      naggingProfile: 'MEDIUM',
+      autoDoneDaysThreshold: 3,
+    });
+    expect(washingFallback.action).toBe('NOTIFY_NEEDS_HANGING');
+    expect(washingFallback.nextStatus).toBeNull();
+    if (washingFallback.action === 'NOTIFY_NEEDS_HANGING') {
+      expect(washingFallback.elapsedMins).toBe(10);
+    }
+  });
 });

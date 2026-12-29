@@ -20,6 +20,23 @@ tags:
 
 ---
 
+## 2026-12-29 · Sprint 5 — Suite de Comportamientos, Unitarios, Integración API y E2E (`BL-QA-002`)
+
+- **Capa 1 — Pruebas unitarias (`washy-core`):**
+  - Ampliados `reconciliation.test.ts` (9 tests: `DRYING` nunca auto-cierra, `READY_TO_FOLD` antes del umbral, `SOAKING` sin `expectedSoakFinishAt`, fallback `washStartedAt + durationMins`) y `nagging.test.ts` (5 tests: silencio `MEDIUM` ≥ 90m / ≥ 3 avisos, escalado `HARD` `INFO`/`WARNING`/`CRITICAL`).
+  - Creado `uiContract.test.ts` (4 tests sobre `plainLanguage.ts` y `getSuggestedClosureGoal`); corregido `TS2532` (`noUncheckedIndexedAccess`) en `plainLanguage.ts`.
+- **Capa 2 — Integración HTTP (`washy-api`):**
+  - Desacoplado `WashyStore` en `packages/washy-api/src/store.ts` + factory `createWashyRequestHandler` en `server.ts` (arranque protegido por `isDirectRun` y lazy import de `db.ts`).
+  - Creado `server.test.ts` (5 suites HTTP reales en puerto efímero): `401` sin sesión / cookie manipulada, `T-001`/`T-002`, mutex cubeta vs. lavadora (`409 WIP_LIMIT_REACHED`), `PATCH` + `unsetMetadataKeys` + `404`, validación `PUT /api/settings` (`400`), `POST /api/reconcile` (anti-avoidance + Auto-Done silla-clóset) y bloqueo de *path traversal*.
+  - Bug real prevenido en `server.ts`: capturado `previousStatus` antes de `store.updateBatch()` para garantizar `fromStatus` exacto en `batch_events`.
+- **Capa 3 — E2E de comportamientos (`packages/washy-ui/e2e/behaviors.spec.ts`):**
+  - Extendido `audit-api.cjs` (`initialBatches`, `initialSettings`, `failOncePaths`, `POST /api/auth/logout`).
+  - 6 flujos críticos en `390×844-light` y `1440×900-dark`: persistencia `HANGING` tras `reload()`, rescate SOS 15 min (> 3h), mutex cubeta vs. lavadora y `WIP = 2` (`Retomar` deshabilitado), folios `T-001`/`T-002` + papelera + renombrado inline persistido, aviso preventivo de silla, resiliencia `500` + `"Reintentar"`, tema manual persistido y `"Cerrar sesión"` → `AuthGate`.
+- **Backlog actualizado:** Registrados `BL-MCP-001` (Sunny MCP `/api/mcp`) y `BL-CTX-001` enriquecido (Google Calendar bidireccional e indicador *quiet* de salud de sincronización, patrón `CoordinaSalud`) en [[BACKLOG]].
+- **Evidencia del 2026-12-29:** `washy-core` `vitest` (**8/8 archivos, 36/36 tests**), `washy-api` `vitest` (**2/2 archivos, 11/11 tests**), `tsc --noEmit` en los 3 paquetes, `playwright test` (**42 passed, 0 failed** = 30 `ux-audit` + 12 `behaviors`) y `lint-okf-backlog.mjs docs` (**Errors: 0, Warnings: 0**).
+
+---
+
 ## 2026-12-29 · Pulido UX/UI `P2/P3` (`BL-UX-003`)
 
 - **Contorno de foco del buscador (`app/dictionary.tsx`):** Estado `searchFocused` con `focusRing` `2px` en `searchBox` y `outlineStyle: 'none'` en el `TextInput` web interno para evitar el recorte entre lupa y botón `X`.

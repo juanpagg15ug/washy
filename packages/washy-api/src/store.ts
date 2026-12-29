@@ -1,0 +1,246 @@
+import crypto from 'node:crypto';
+import { eq, inArray, or } from 'drizzle-orm';
+import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import type { Pool } from 'pg';
+import * as schema from 'washy-core/src/db/schema';
+import type { NaggingProfile } from 'washy-core/src/rules/nagging';
+
+export type BatchRow = typeof schema.batches.$inferSelect;
+export type BatchCategoryRow = typeof schema.batchCategories.$inferSelect;
+export type CategoryRow = typeof schema.categories.$inferSelect;
+export type WashRuleRow = typeof schema.washRules.$inferSelect;
+export type SettingsRow = typeof schema.userSettings.$inferSelect;
+
+export interface WashyStore {
+  ping(): Promise<void>;
+  upsertGoogleUser(input: { sub: string; email: string; name: string }): Promise<{ userId: string }>;
+  getEffectiveSettings(userId: string): Promise<SettingsRow>;
+  saveSettings(input: {
+    userId: string;
+    name: string;
+    email: string | null;
+    naggingProfile: NaggingProfile;
+    autoDoneDaysThreshold: number;
+    defaultWasherMins: number;
+  }): Promise<SettingsRow>;
+  getBootstrapData(userId: string): Promise<{
+    batches: BatchRow[];
+    batchCategories: BatchCategoryRow[];
+    categories: CategoryRow[];
+    washRules: WashRuleRow[];
+    settings: SettingsRow;
+  }>;
+  listBatches(): Promise<BatchRow[]>;
+  getBatchById(batchId: string): Promise<BatchRow | null>;
+  insertBatch(input: {
+    id: string;
+    status: BatchRow['status'];
+    priorityScore: number;
+    ownerId: string;
+    metadata: Record<string, unknown>;
+    categoryId?: string;
+  }): Promise<BatchRow>;
+  updateBatch(input: {
+    batchId: string;
+    status: BatchRow['status'];
+    metadata: Record<string, unknown>;
+    categoryId?: string;
+  }): Promise<BatchRow>;
+  listCandidateBatchesForReconcile(): Promise<BatchRow[]>;
+  getBatchWashDurationMins(batchId: string): Promise<number | null>;
+  insertBatchEvent(input: {
+    batchId: string;
+    eventType: typeof schema.batchEvents.$inferInsert.eventType;
+    fromStatus?: BatchRow['status'] | null;
+    toStatus: BatchRow['status'];
+    actorId: string | null;
+    metadata?: Record<string, unknown> | null;
+  }): Promise<void>;
+  insertNotificationLog(input: {
+    batchId: string;
+    type: typeof schema.notificationLogs.$inferInsert.type;
+    scheduledFor: Date;
+    deliveredAt: Date | null;
+    status: typeof schema.notificationLogs.$inferInsert.status;
+  }): Promise<void>;
+}
+
+export function defaultSettings(userId: string): SettingsRow {
+  return {
+    userId,
+    defaultWasherMins: 30,
+    autoDoneDaysThreshold: 3,
+    naggingProfile: 'MEDIUM',
+  };
+}
+
+export function createPgStore(
+  pool: Pool,
+  db: NodePgDatabase<typeof schema>
+): WashyStore {
+  const {
+    batches,
+    batchCategories,
+    batchEvents,
+    categories,
+    notificationLogs,
+    users,
+    userSettings,
+    washRules,
+  } = schema;
+
+  async function getEffectiveSettings(userId: string): Promise<SettingsRow> {
+    const own = await db.select().from(userSettings).where(eq(userSettings.userId, userId));
+    if (own.length > 0) return own[0];
+    const anyRow = await db.select().from(userSettings).limit(1);
+    if (anyRow.length > 0) return anyRow[0];
+    return defaultSettings(userId);
+  }
+
+  return {
+    async ping() {
+      await pool.query('SELECT 1');
+    },
+    async upsertGoogleUser({ sub, email, name }) {
+      const normalizedEmail = email.trim().toLowerCase();
+      const existing = await db
+        .select()
+        .from(users)
+        .where(or(eq(users.googleSub, sub), eq(users.email, normalizedEmail)))
+        .limit(1);
+
+      if (existing.length > 0) {
+        const userId = existing[0].id;
+        await db
+          .update(users)
+          .set({ email: normalizedEmail, googleSub: sub, name })
+          .where(eq(users.id, userId));
+        return { userId };
+      }
+
+      const userId = `google-${sub}`;
+      await db
+        .insert(users)
+        .values({ id: userId, email: normalizedEmail, googleSub: sub, name })
+        .onConflictDoNothing({ target: users.id });
+      return { userId };
+    },
+    getEffectiveSettings,
+    async saveSettings({ userId, name, email, naggingProfile, autoDoneDaysThreshold, defaultWasherMins }) {
+      await db
+        .insert(users)
+        .values({ id: userId, name, email })
+        .onConflictDoNothing({ target: users.id });
+
+      const existing = await db.select().from(userSettings).where(eq(userSettings.userId, userId));
+      if (existing.length > 0) {
+        const [updated] = await db
+          .update(userSettings)
+          .set({ naggingProfile, autoDoneDaysThreshold, defaultWasherMins })
+          .where(eq(userSettings.userId, userId))
+          .returning();
+        return updated;
+      }
+      const [inserted] = await db
+        .insert(userSettings)
+        .values({ userId, naggingProfile, autoDoneDaysThreshold, defaultWasherMins })
+        .returning();
+      return inserted;
+    },
+    async getBootstrapData(userId) {
+      const [allBatches, allLinks, allCats, allRules, settings] = await Promise.all([
+        db.select().from(batches),
+        db.select().from(batchCategories),
+        db.select().from(categories),
+        db.select().from(washRules),
+        getEffectiveSettings(userId),
+      ]);
+      return {
+        batches: allBatches,
+        batchCategories: allLinks,
+        categories: allCats,
+        washRules: allRules,
+        settings,
+      };
+    },
+    async listBatches() {
+      return db.select().from(batches);
+    },
+    async getBatchById(batchId) {
+      const rows = await db.select().from(batches).where(eq(batches.id, batchId));
+      return rows[0] ?? null;
+    },
+    async insertBatch({ id, status, priorityScore, ownerId, metadata, categoryId }) {
+      const [inserted] = await db
+        .insert(batches)
+        .values({
+          id,
+          status,
+          priorityScore,
+          ownerId,
+          createdAt: new Date(),
+          metadata,
+        })
+        .returning();
+      if (categoryId && categoryId.trim().length > 0) {
+        await db
+          .insert(batchCategories)
+          .values({ batchId: id, categoryId: categoryId.trim() })
+          .onConflictDoNothing();
+      }
+      return inserted;
+    },
+    async updateBatch({ batchId, status, metadata, categoryId }) {
+      const [updated] = await db
+        .update(batches)
+        .set({ status, metadata })
+        .where(eq(batches.id, batchId))
+        .returning();
+      if (categoryId && categoryId.trim().length > 0) {
+        await db
+          .insert(batchCategories)
+          .values({ batchId, categoryId: categoryId.trim() })
+          .onConflictDoNothing();
+      }
+      return updated;
+    },
+    async listCandidateBatchesForReconcile() {
+      return db
+        .select()
+        .from(batches)
+        .where(inArray(batches.status, ['WASHING', 'SOAKING', 'READY_TO_FOLD']));
+    },
+    async getBatchWashDurationMins(batchId) {
+      const ruleResult = await db
+        .select({ duration: washRules.baseDurationMins })
+        .from(batchCategories)
+        .innerJoin(categories, eq(batchCategories.categoryId, categories.id))
+        .innerJoin(washRules, eq(categories.defaultWashRuleId, washRules.id))
+        .where(eq(batchCategories.batchId, batchId))
+        .limit(1);
+      return ruleResult.length > 0 && ruleResult[0].duration ? ruleResult[0].duration : null;
+    },
+    async insertBatchEvent({ batchId, eventType, fromStatus, toStatus, actorId, metadata }) {
+      await db.insert(batchEvents).values({
+        id: crypto.randomUUID(),
+        batchId,
+        eventType,
+        fromStatus: fromStatus ?? null,
+        toStatus,
+        actorId,
+        metadata: metadata ?? null,
+        createdAt: new Date(),
+      });
+    },
+    async insertNotificationLog({ batchId, type, scheduledFor, deliveredAt, status }) {
+      await db.insert(notificationLogs).values({
+        id: crypto.randomUUID(),
+        batchId,
+        type,
+        scheduledFor,
+        deliveredAt,
+        status,
+      });
+    },
+  };
+}

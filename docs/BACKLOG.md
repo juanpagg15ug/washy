@@ -51,24 +51,36 @@ _Sin ítems bloqueantes en proceso (Sprint 4 `BL-QA-001` y pulido `BL-UX-003` gr
 #### `BL-OPS-001` — Tareas en segundo plano nativas (`expo-task-manager`)
 - **Estado:** `PENDIENTE`
 - **Ventana objetivo:** `2027-04-01 .. 2027-04-30`
-- **Dependencias:** `BL-SEC-002`
+- **Dependencias:** `BL-NAT-001`
 - **Módulos:** `packages/washy-ui/src/shared/hooks/useReconciliation.ts`
 - **Criterios de aceptación:**
   - Ejecución pasiva confiable en Android/iOS cuando la app está suspendida usando `notificationLogs` como cola de mensajes.
 
-#### `BL-CTX-001` — Motor predictivo (`activityLogs`, calendario y priorización automática)
+#### `BL-CTX-001` — Motor predictivo y sincronización bidireccional con Google Calendar
 - **Estado:** `PENDIENTE`
 - **Ventana objetivo:** `2027-05-01 .. 2027-05-31`
-- **Dependencias:** `BL-SEC-002`
-- **Módulos:** `packages/washy-core/src/db/schema.ts`, `packages/washy-ui/app/(tabs)/index.tsx`
+- **Dependencias:** Ninguna (infraestructura PostgreSQL + Google OAuth activa)
+- **Módulos:** `packages/washy-core/src/db/schema.ts`, `packages/washy-api/src/`, `packages/washy-ui/app/(tabs)/index.tsx`, `packages/washy-ui/app/settings.tsx`
 - **Criterios de aceptación:**
-  - Alimentación manual/webhook (Health Connect / Samsung Routines / Google Calendar) para ajustar `priorityScore` sin fricción.
-  - Recomendación automática de la tanda prioritaria sin saturar la pantalla principal.
+  - Bloqueo proactivo del semáforo cuando una tanda terminaría durante una junta de Google Calendar (mismo patrón de integración que `CoordinaSalud`).
+  - Creación/actualización de eventos de tanda y limpieza automática de eventos *zombie* al disparar `AUTO_DONE_CHAIR_BUFFER`.
+  - Indicador *quiet* de salud de sincronización (`last_synced_at`, `last_error`, expiración de token) en `settings.tsx` con aviso en lenguaje claro.
+  - Alimentación manual/webhook (`activityLogs`, Health Connect / Samsung Routines) para ajustar `priorityScore` sin saturar la pantalla principal.
+
+#### `BL-MCP-001` — Servidor Sunny MCP (`/api/mcp`) para Washy
+- **Estado:** `PENDIENTE`
+- **Ventana objetivo:** `2027-05-01 .. 2027-05-31`
+- **Dependencias:** Ninguna (API privada `washy-api` en producción)
+- **Módulos:** `packages/washy-api/src/mcp/`, `packages/washy-core/src/rules/`
+- **Criterios de aceptación:**
+  - Endpoint HTTP MCP autenticado en `washy-api` (`/api/mcp`), siguiendo la arquitectura de `CoordinaSalud` (`sunny-mcp-service`).
+  - Tools de solo lectura y mutación segura reutilizando las reglas puras de `washy-core`: consultar semáforo solar/espacios activos, listar `En espera`, agendar tanda y avanzar estado respetando WIP = 2 y mutex lavadora/cubeta.
+  - Token/clave revocable dedicado en Railway (*fail-closed*) y pruebas de integración HTTP.
 
 #### `BL-MULTI-001` — Hogar compartido (Handoff y Máquina Ocupada)
 - **Estado:** `PENDIENTE`
 - **Ventana objetivo:** `2027-06-01 .. 2027-06-30`
-- **Dependencias:** `BL-SEC-002`
+- **Dependencias:** Ninguna (`washy-app` + Google OAuth activos)
 - **Módulos:** `packages/washy-core/src/db/schema.ts`, `packages/washy-ui/app/(tabs)/index.tsx`, `packages/washy-ui/app/batch/[id].tsx`
 - **Criterios de aceptación:**
   - Soporte para transferir responsabilidad de una tanda (`handlerId`) y botón rápido `[Máquina ocupada por otra persona]` con temporizador pasivo.
