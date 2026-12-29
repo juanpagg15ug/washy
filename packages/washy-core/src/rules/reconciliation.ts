@@ -24,7 +24,13 @@ export interface ReconcilableBatchMetadata {
   dryingStartedAt?: number;
   dryingFinishedAt?: number;
   estimatedDryingMins?: number;
+  dryingAlertSentAt?: number;
+  calendarScheduledAt?: string | null;
+  scheduledReminderSentAt?: number;
   naggingNotificationsSent?: number;
+  lastReconciliationAlertAt?: number;
+  label?: string;
+  batchNumber?: string;
   [key: string]: unknown;
 }
 
@@ -60,6 +66,19 @@ export type ReconciliationAction =
       nextStatus: null;
       elapsedMins: number;
       nagging: NaggingDecision;
+    }
+  | {
+      action: 'NOTIFY_DRYING_READY';
+      nextStatus: null;
+      title: string;
+      body: string;
+    }
+  | {
+      action: 'NOTIFY_SCHEDULED_REMINDER';
+      nextStatus: null;
+      title: string;
+      body: string;
+      scheduledAtMs: number;
     }
   | {
       action: 'AUTO_DONE_CHAIR_BUFFER';
@@ -98,11 +117,37 @@ function toTimestampMs(value: Date | string | number | undefined | null): number
   return Number.isFinite(ms) ? ms : null;
 }
 
+function applyCooldown(
+  nagging: NaggingDecision,
+  nowMs: number,
+  notificationsSent: number,
+  lastAlertAt: unknown
+): NaggingDecision {
+  if (!nagging.shouldNotify || notificationsSent <= 0) return nagging;
+  if (typeof lastAlertAt !== 'number' || !Number.isFinite(lastAlertAt)) return nagging;
+  const cooldownMs = Math.max(1, nagging.repeatIntervalMins || 15) * MS_PER_MINUTE;
+  if (nowMs - lastAlertAt < cooldownMs) {
+    return { ...nagging, shouldNotify: false };
+  }
+  return nagging;
+}
+
+function formatBatchDisplayName(meta: ReconcilableBatchMetadata): string {
+  const code = typeof meta.batchNumber === 'string' && meta.batchNumber.trim() ? meta.batchNumber.trim() : null;
+  const label = typeof meta.label === 'string' && meta.label.trim() ? meta.label.trim() : null;
+  if (code && label) return `${code} · ${label}`;
+  if (label) return label;
+  if (code) return code;
+  return 'Tu tanda';
+}
+
 /**
  * Motor puro de reconciliación de Washy:
  * - WASHING vencida NUNCA salta a READY_TO_FOLD (regla anti-avoidance: la ropa sigue húmeda en el tambor).
- * - Prioriza metadata.expectedMachineFinishAt y metadata.washStartedAt sobre createdAt (que puede venir de Backlog).
+ * - Cooldown determinista: impide reenviar avisos antes de repeatIntervalMins (cero spam tras reinicios o ticks).
  * - SOAKING vencido solo notifica si existe expectedSoakFinishAt.
+ * - DRYING NUNCA auto-cierra; envía 1 solo aviso amable cuando pasa la hora estimada de secado.
+ * - BACKLOG agendado envía 1 solo recordatorio dentro de las primeras 24h desde calendarScheduledAt.
  * - READY_TO_FOLD aplica Auto-Done sin culpa tras autoDoneDaysThreshold días desde dryingFinishedAt.
  */
 export function evaluateBatchReconciliation(
@@ -113,9 +158,10 @@ export function evaluateBatchReconciliation(
 
   if (batch.status === 'WASHING') {
     const recordedFinish = meta.machineFinishedAt ?? meta.expectedMachineFinishAt;
-    let expectedFinishMs = typeof recordedFinish === 'number' && Number.isFinite(recordedFinish)
-      ? recordedFinish
-      : null;
+    let expectedFinishMs =
+      typeof recordedFinish === 'number' && Number.isFinite(recordedFinish)
+        ? recordedFinish
+        : null;
 
     if (expectedFinishMs === null) {
       if (typeof meta.washStartedAt === 'number' && Number.isFinite(meta.washStartedAt)) {
@@ -133,7 +179,8 @@ export function evaluateBatchReconciliation(
     const elapsedMins = Math.max(0, Math.round((nowMs - expectedFinishMs) / MS_PER_MINUTE));
     const notificationsSent =
       typeof meta.naggingNotificationsSent === 'number' ? meta.naggingNotificationsSent : 0;
-    const nagging = getNaggingDecision(naggingProfile, elapsedMins, notificationsSent);
+    const rawNagging = getNaggingDecision(naggingProfile, elapsedMins, notificationsSent);
+    const nagging = applyCooldown(rawNagging, nowMs, notificationsSent, meta.lastReconciliationAlertAt);
 
     return {
       action: 'NOTIFY_NEEDS_HANGING',
@@ -157,13 +204,61 @@ export function evaluateBatchReconciliation(
     const elapsedMins = Math.max(0, Math.round((nowMs - expectedSoakMs) / MS_PER_MINUTE));
     const notificationsSent =
       typeof meta.naggingNotificationsSent === 'number' ? meta.naggingNotificationsSent : 0;
-    const nagging = getNaggingDecision(naggingProfile, elapsedMins, notificationsSent);
+    const rawNagging = getNaggingDecision(naggingProfile, elapsedMins, notificationsSent);
+    const nagging = applyCooldown(rawNagging, nowMs, notificationsSent, meta.lastReconciliationAlertAt);
 
     return {
       action: 'NOTIFY_SOAK_READY',
       nextStatus: null,
       elapsedMins,
       nagging,
+    };
+  }
+
+  if (batch.status === 'DRYING') {
+    if (typeof meta.dryingAlertSentAt === 'number' && Number.isFinite(meta.dryingAlertSentAt)) {
+      return { action: 'NONE', nextStatus: null };
+    }
+    if (typeof meta.dryingStartedAt !== 'number' || !Number.isFinite(meta.dryingStartedAt)) {
+      return { action: 'NONE', nextStatus: null };
+    }
+    const estMins =
+      typeof meta.estimatedDryingMins === 'number' && Number.isFinite(meta.estimatedDryingMins)
+        ? meta.estimatedDryingMins
+        : 240;
+    const expectedDryMs = meta.dryingStartedAt + estMins * MS_PER_MINUTE;
+    if (nowMs < expectedDryMs) {
+      return { action: 'NONE', nextStatus: null };
+    }
+
+    const name = formatBatchDisplayName(meta);
+    return {
+      action: 'NOTIFY_DRYING_READY',
+      nextStatus: null,
+      title: 'Ropa lista en el tendedero',
+      body: `${name} ya cumplió su tiempo estimado de secado. Cuando puedas, descuélgala para liberar el espacio.`,
+    };
+  }
+
+  if (batch.status === 'BACKLOG') {
+    if (
+      typeof meta.scheduledReminderSentAt === 'number' &&
+      Number.isFinite(meta.scheduledReminderSentAt)
+    ) {
+      return { action: 'NONE', nextStatus: null };
+    }
+    const scheduledMs = toTimestampMs(meta.calendarScheduledAt);
+    if (scheduledMs === null || nowMs < scheduledMs || nowMs - scheduledMs > MS_PER_DAY) {
+      return { action: 'NONE', nextStatus: null };
+    }
+
+    const name = formatBatchDisplayName(meta);
+    return {
+      action: 'NOTIFY_SCHEDULED_REMINDER',
+      nextStatus: null,
+      title: 'Tanda agendada para ahora',
+      body: `${name} estaba programada para este momento. Ábrela solo si hoy tienes energía.`,
+      scheduledAtMs: scheduledMs,
     };
   }
 

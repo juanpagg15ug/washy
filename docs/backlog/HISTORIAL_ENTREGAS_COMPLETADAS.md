@@ -20,6 +20,23 @@ tags:
 
 ---
 
+## 2026-12-29 · Notificaciones Web Push (VAPID), PWA Instalable y Cooldown (`BL-NUDGE-001`)
+
+- **Dominio y esquema (`packages/washy-core/`):**
+  - Cooldown determinista en `reconciliation.ts` (`nowMs - lastReconciliationAlertAt >= repeatIntervalMins`), evitando spam tras reinicios o ticks cada 60 s.
+  - Cobertura de `DRYING` (1 solo aviso amable `NOTIFY_DRYING_READY`, nunca auto-cierra) y `BACKLOG` agendado (`NOTIFY_SCHEDULED_REMINDER` dentro de 24 h desde `calendarScheduledAt`).
+  - Tabla aditiva `push_subscriptions` en `schema.ts` y `migrate.ts`.
+- **API y scheduler (`packages/washy-api/`):**
+  - `src/push.ts` con `web-push` (VAPID), manejo de errores `404`/`410` para poda automática de suscripciones expiradas.
+  - Endpoints protegidos `GET /api/push/public-key`, `POST/DELETE /api/push/subscribe` y `POST /api/push/test` + `runReconciliationPass` + ticker interno cada `60 s` con guarda anti-solapamiento (sin Redis ni servicios adicionales).
+  - Headers `application/manifest+json` para `manifest.json` y `no-cache` para `sw.js`.
+  - Claves `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` y `VAPID_SUBJECT` generadas en memoria y almacenadas directamente en Railway (`washy-app`).
+- **PWA e interfaz (`packages/washy-ui/`):**
+  - Creados `public/manifest.json`, `public/sw.js` (abre `/batch/<id>` en `notificationclick`), `public/icons/{icon.svg,icon-192.png,icon-512.png}`, `app/+html.tsx` (cero hex raw) y `src/shared/lib/push.ts`.
+  - Sección **"Avisos en este dispositivo"** en `app/settings.tsx` con **"Activar avisos en este dispositivo"**, **"Desactivar en este dispositivo"** y **"Enviar aviso de prueba"**.
+
+---
+
 ## 2026-12-29 · Sprint 5 — Suite de Comportamientos, Unitarios, Integración API y E2E (`BL-QA-002`)
 
 - **Capa 1 — Pruebas unitarias (`washy-core`):**

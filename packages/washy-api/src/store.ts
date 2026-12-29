@@ -4,6 +4,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Pool } from 'pg';
 import * as schema from 'washy-core/src/db/schema';
 import type { NaggingProfile } from 'washy-core/src/rules/nagging';
+import type { PushSubscriptionRecord } from './push';
 
 export type BatchRow = typeof schema.batches.$inferSelect;
 export type BatchCategoryRow = typeof schema.batchCategories.$inferSelect;
@@ -63,6 +64,18 @@ export interface WashyStore {
     deliveredAt: Date | null;
     status: typeof schema.notificationLogs.$inferInsert.status;
   }): Promise<void>;
+  listPushSubscriptions(userId?: string): Promise<PushSubscriptionRecord[]>;
+  upsertPushSubscription(input: {
+    userId: string;
+    userName: string;
+    userEmail: string | null;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    userAgent: string | null;
+  }): Promise<PushSubscriptionRecord>;
+  deletePushSubscription(endpoint: string, userId?: string): Promise<void>;
+  touchPushSubscription(endpoint: string): Promise<void>;
 }
 
 export function defaultSettings(userId: string): SettingsRow {
@@ -84,6 +97,7 @@ export function createPgStore(
     batchEvents,
     categories,
     notificationLogs,
+    pushSubscriptions,
     users,
     userSettings,
     washRules,
@@ -208,7 +222,7 @@ export function createPgStore(
       return db
         .select()
         .from(batches)
-        .where(inArray(batches.status, ['WASHING', 'SOAKING', 'READY_TO_FOLD']));
+        .where(inArray(batches.status, ['BACKLOG', 'SOAKING', 'WASHING', 'DRYING', 'READY_TO_FOLD']));
     },
     async getBatchWashDurationMins(batchId) {
       const ruleResult = await db
@@ -241,6 +255,86 @@ export function createPgStore(
         deliveredAt,
         status,
       });
+    },
+    async listPushSubscriptions(userId) {
+      const rows = userId
+        ? await db.select().from(pushSubscriptions).where(eq(pushSubscriptions.userId, userId))
+        : await db.select().from(pushSubscriptions);
+      return rows.map((r) => ({
+        id: r.id,
+        userId: r.userId,
+        endpoint: r.endpoint,
+        p256dh: r.p256dh,
+        auth: r.auth,
+        userAgent: r.userAgent ?? null,
+      }));
+    },
+    async upsertPushSubscription({ userId, userName, userEmail, endpoint, p256dh, auth, userAgent }) {
+      await db
+        .insert(users)
+        .values({ id: userId, name: userName, email: userEmail })
+        .onConflictDoNothing({ target: users.id });
+
+      const existing = await db
+        .select()
+        .from(pushSubscriptions)
+        .where(eq(pushSubscriptions.endpoint, endpoint))
+        .limit(1);
+
+      if (existing.length > 0) {
+        const [updated] = await db
+          .update(pushSubscriptions)
+          .set({ userId, p256dh, auth, userAgent })
+          .where(eq(pushSubscriptions.endpoint, endpoint))
+          .returning();
+        return {
+          id: updated.id,
+          userId: updated.userId,
+          endpoint: updated.endpoint,
+          p256dh: updated.p256dh,
+          auth: updated.auth,
+          userAgent: updated.userAgent ?? null,
+        };
+      }
+
+      const [inserted] = await db
+        .insert(pushSubscriptions)
+        .values({
+          id: crypto.randomUUID(),
+          userId,
+          endpoint,
+          p256dh,
+          auth,
+          userAgent,
+        })
+        .returning();
+      return {
+        id: inserted.id,
+        userId: inserted.userId,
+        endpoint: inserted.endpoint,
+        p256dh: inserted.p256dh,
+        auth: inserted.auth,
+        userAgent: inserted.userAgent ?? null,
+      };
+    },
+    async deletePushSubscription(endpoint, userId) {
+      if (userId) {
+        const existing = await db
+          .select()
+          .from(pushSubscriptions)
+          .where(eq(pushSubscriptions.endpoint, endpoint))
+          .limit(1);
+        if (existing.length > 0 && existing[0].userId !== userId) {
+          return;
+        }
+      }
+      await db.delete(pushSubscriptions).where(eq(pushSubscriptions.endpoint, endpoint));
+    },
+    async touchPushSubscription(endpoint) {
+      await db
+        .update(pushSubscriptions)
+        .set({ lastUsedAt: new Date() })
+        .where(eq(pushSubscriptions.endpoint, endpoint));
     },
   };
 }

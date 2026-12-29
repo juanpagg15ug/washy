@@ -29,10 +29,18 @@ import {
   type OAuthStatePayload,
   type SessionPayload,
 } from './auth';
+import {
+  createNoopPushDispatcher,
+  createWebPushDispatcher,
+  loadVapidConfig,
+  type PushDispatcher,
+  type PushPayload,
+} from './push';
 import { createPgStore, type BatchRow, type WashyStore } from './store';
 
 const SESSION_MAX_AGE_SECS = 7 * 24 * 60 * 60;
 const OAUTH_STATE_MAX_AGE_SECS = 10 * 60;
+const RECONCILE_INTERVAL_MS = 60 * 1000;
 
 const VALID_BATCH_STATUSES = new Set([
   'BACKLOG',
@@ -78,6 +86,7 @@ export interface WashyHandlerDeps {
   authConfig: AuthConfig;
   store: WashyStore;
   staticDir: string;
+  pushDispatcher?: PushDispatcher;
   port?: number;
 }
 
@@ -124,8 +133,245 @@ async function readJsonBody<T = Record<string, unknown>>(req: http.IncomingMessa
   return JSON.parse(raw) as T;
 }
 
+async function dispatchPushToUser(
+  store: WashyStore,
+  pushDispatcher: PushDispatcher,
+  userId: string | undefined,
+  payload: PushPayload
+): Promise<{ sent: number; failed: number; pruned: number }> {
+  if (!pushDispatcher.isConfigured()) {
+    return { sent: 0, failed: 0, pruned: 0 };
+  }
+  const subs = await store.listPushSubscriptions(userId);
+  let sent = 0;
+  let failed = 0;
+  let pruned = 0;
+
+  for (const sub of subs) {
+    const result = await pushDispatcher.send(sub, payload);
+    if (result.ok) {
+      sent += 1;
+      await store.touchPushSubscription(sub.endpoint);
+    } else if (result.gone) {
+      pruned += 1;
+      await store.deletePushSubscription(sub.endpoint);
+    } else {
+      failed += 1;
+    }
+  }
+  return { sent, failed, pruned };
+}
+
+export async function runReconciliationPass(input: {
+  store: WashyStore;
+  pushDispatcher: PushDispatcher;
+  fallbackUserId?: string;
+  nowMs?: number;
+}) {
+  const { store, pushDispatcher, fallbackUserId, nowMs = Date.now() } = input;
+  const candidateBatches = await store.listCandidateBatchesForReconcile();
+  const notifications: Array<{
+    batchId: string;
+    action:
+      | 'NOTIFY_NEEDS_HANGING'
+      | 'NOTIFY_SOAK_READY'
+      | 'NOTIFY_DRYING_READY'
+      | 'NOTIFY_SCHEDULED_REMINDER';
+    title: string;
+    body: string;
+    severity: string;
+  }> = [];
+
+  for (const batch of candidateBatches) {
+    const targetUserId = batch.ownerId ?? fallbackUserId ?? DEFAULT_LOCAL_USER_ID;
+    const settings = await store.getEffectiveSettings(targetUserId);
+    const naggingProfile = (settings.naggingProfile as NaggingProfile) || 'MEDIUM';
+    const autoDoneDaysThreshold = settings.autoDoneDaysThreshold ?? 3;
+    const defaultWasherMins = settings.defaultWasherMins ?? 30;
+
+    const metadata = ((batch.metadata ?? {}) as Record<string, unknown>) as ReconcilableBatchMetadata;
+    let durationMins = defaultWasherMins;
+    if (batch.status === 'WASHING') {
+      const customDuration = await store.getBatchWashDurationMins(batch.id);
+      if (customDuration) durationMins = customDuration;
+    }
+
+    const decision = evaluateBatchReconciliation({
+      batch: {
+        id: batch.id,
+        status: batch.status,
+        createdAt: batch.createdAt,
+        metadata,
+      },
+      nowMs,
+      durationMins,
+      naggingProfile,
+      autoDoneDaysThreshold,
+    });
+
+    if (decision.action === 'AUTO_DONE_CHAIR_BUFFER') {
+      await store.updateBatch({
+        batchId: batch.id,
+        status: 'DONE',
+        metadata: metadata as Record<string, unknown>,
+      });
+      await store.insertBatchEvent({
+        batchId: batch.id,
+        eventType: 'SYSTEM_AUTO_DONE',
+        fromStatus: 'READY_TO_FOLD',
+        toStatus: 'DONE',
+        actorId: null,
+        metadata: {
+          note: 'Cierre automático sin culpa (tolerancia silla-clóset)',
+          idleDays: decision.idleDays,
+        },
+      });
+      continue;
+    }
+
+    if (
+      decision.action === 'NOTIFY_NEEDS_HANGING' &&
+      (!metadata.machineFinishedAt || !metadata.needsHangingAlert)
+    ) {
+      const updatedMeta: Record<string, unknown> = {
+        ...metadata,
+        machineFinishedAt: metadata.machineFinishedAt ?? decision.machineFinishedAt,
+        needsHangingAlert: true,
+      };
+      await store.updateBatch({
+        batchId: batch.id,
+        status: batch.status,
+        metadata: updatedMeta,
+      });
+      Object.assign(metadata, updatedMeta);
+    }
+
+    if (
+      (decision.action === 'NOTIFY_NEEDS_HANGING' || decision.action === 'NOTIFY_SOAK_READY') &&
+      decision.nagging.shouldNotify
+    ) {
+      const notifType =
+        decision.nagging.severity === 'CRITICAL'
+          ? 'CRITICAL'
+          : decision.nagging.severity === 'WARNING'
+            ? 'NAGGING'
+            : 'REMINDER';
+
+      const prevSent =
+        typeof metadata.naggingNotificationsSent === 'number'
+          ? metadata.naggingNotificationsSent
+          : 0;
+
+      const nextMeta: Record<string, unknown> = {
+        ...metadata,
+        naggingNotificationsSent: prevSent + 1,
+        lastReconciliationAlertAt: nowMs,
+      };
+      await store.updateBatch({
+        batchId: batch.id,
+        status: batch.status,
+        metadata: nextMeta,
+      });
+
+      const pushRes = await dispatchPushToUser(store, pushDispatcher, batch.ownerId ?? undefined, {
+        title: decision.nagging.title,
+        body: decision.nagging.body,
+        url: `/batch/${batch.id}`,
+        tag: `washy-${batch.id}`,
+        requireInteraction: decision.nagging.severity === 'CRITICAL',
+      });
+
+      await store.insertNotificationLog({
+        batchId: batch.id,
+        type: notifType,
+        scheduledFor: new Date(nowMs),
+        deliveredAt: pushRes.sent > 0 ? new Date(nowMs) : null,
+        status: pushRes.sent > 0 ? 'DELIVERED' : 'PENDING',
+      });
+
+      notifications.push({
+        batchId: batch.id,
+        action: decision.action,
+        title: decision.nagging.title,
+        body: decision.nagging.body,
+        severity: decision.nagging.severity,
+      });
+      continue;
+    }
+
+    if (decision.action === 'NOTIFY_DRYING_READY') {
+      await store.updateBatch({
+        batchId: batch.id,
+        status: batch.status,
+        metadata: { ...metadata, dryingAlertSentAt: nowMs },
+      });
+
+      const pushRes = await dispatchPushToUser(store, pushDispatcher, batch.ownerId ?? undefined, {
+        title: decision.title,
+        body: decision.body,
+        url: `/batch/${batch.id}`,
+        tag: `washy-dry-${batch.id}`,
+      });
+
+      await store.insertNotificationLog({
+        batchId: batch.id,
+        type: 'REMINDER',
+        scheduledFor: new Date(nowMs),
+        deliveredAt: pushRes.sent > 0 ? new Date(nowMs) : null,
+        status: pushRes.sent > 0 ? 'DELIVERED' : 'PENDING',
+      });
+
+      notifications.push({
+        batchId: batch.id,
+        action: decision.action,
+        title: decision.title,
+        body: decision.body,
+        severity: 'INFO',
+      });
+      continue;
+    }
+
+    if (decision.action === 'NOTIFY_SCHEDULED_REMINDER') {
+      await store.updateBatch({
+        batchId: batch.id,
+        status: batch.status,
+        metadata: { ...metadata, scheduledReminderSentAt: nowMs },
+      });
+
+      const pushRes = await dispatchPushToUser(store, pushDispatcher, batch.ownerId ?? undefined, {
+        title: decision.title,
+        body: decision.body,
+        url: `/batch/${batch.id}`,
+        tag: `washy-sched-${batch.id}`,
+      });
+
+      await store.insertNotificationLog({
+        batchId: batch.id,
+        type: 'REMINDER',
+        scheduledFor: new Date(decision.scheduledAtMs),
+        deliveredAt: pushRes.sent > 0 ? new Date(nowMs) : null,
+        status: pushRes.sent > 0 ? 'DELIVERED' : 'PENDING',
+      });
+
+      notifications.push({
+        batchId: batch.id,
+        action: decision.action,
+        title: decision.title,
+        body: decision.body,
+        severity: 'INFO',
+      });
+    }
+  }
+
+  return {
+    reconciledCount: candidateBatches.length,
+    notifications,
+  };
+}
+
 export function createWashyRequestHandler(deps: WashyHandlerDeps) {
   const { authConfig, store, staticDir } = deps;
+  const pushDispatcher = deps.pushDispatcher ?? createNoopPushDispatcher();
   const fallbackPort = deps.port ?? 8081;
   const useSecureCookie = authConfig.isProduction || authConfig.appOrigin.startsWith('https://');
   const resolvedStaticDir = path.resolve(staticDir);
@@ -207,15 +453,38 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
       }
     }
 
+    const baseName = path.basename(filePath).toLowerCase();
     const ext = path.extname(filePath).toLowerCase();
-    const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
+    const mime =
+      baseName === 'manifest.json'
+        ? 'application/manifest+json; charset=utf-8'
+        : MIME_TYPES[ext] ?? 'application/octet-stream';
     res.statusCode = 200;
     res.setHeader('Content-Type', mime);
-    if (ext === '.woff2' || ext === '.woff' || filePath.includes(`${path.sep}_expo${path.sep}`)) {
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    } else if (ext === '.html') {
+    if (baseName === 'sw.js' || baseName === 'manifest.json' || ext === '.html') {
       res.setHeader('Cache-Control', 'no-cache');
+    } else if (ext === '.woff2' || ext === '.woff' || filePath.includes(`${path.sep}_expo${path.sep}`)) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     }
+
+    // Inyecta metadatos PWA (manifest, icono, theme-color, lang="es") en index.html de Expo SPA
+    if (baseName === 'index.html') {
+      let html = fs.readFileSync(filePath, 'utf8');
+      html = html.replace(/<html lang="[^"]*">/i, '<html lang="es">');
+      html = html.replace(/<title>[^<]*<\/title>/i, '<title>Washy</title>');
+      if (!html.includes('rel="manifest"')) {
+        const pwaTags = [
+          '    <link rel="manifest" href="/manifest.json" />',
+          '    <meta name="theme-color" content="#1F6E68" />',
+          '    <link rel="icon" href="/icons/icon-192.png" />',
+          '    <link rel="apple-touch-icon" href="/icons/icon-192.png" />',
+        ].join('\n');
+        html = html.replace('</head>', `${pwaTags}\n  </head>`);
+      }
+      res.end(html);
+      return;
+    }
+
     fs.createReadStream(filePath).pipe(res);
   }
 
@@ -246,6 +515,7 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
           ok: true,
           db: 'connected',
           authRequired: authConfig.authRequired,
+          pushConfigured: pushDispatcher.isConfigured(),
           timestamp: new Date().toISOString(),
         });
       } catch (err) {
@@ -378,6 +648,89 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
         return;
       }
 
+      // ---- Web Push (VAPID) ----
+      if (method === 'GET' && pathname === '/api/push/public-key') {
+        const subs = await store.listPushSubscriptions(user.id);
+        sendJson(res, 200, {
+          configured: pushDispatcher.isConfigured(),
+          publicKey: pushDispatcher.getPublicKey(),
+          subscribedCount: subs.length,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/push/subscribe') {
+        let body: { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'INVALID_JSON' });
+          return;
+        }
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        const p256dh = typeof body.keys?.p256dh === 'string' ? body.keys.p256dh.trim() : '';
+        const auth = typeof body.keys?.auth === 'string' ? body.keys.auth.trim() : '';
+
+        if (!endpoint.startsWith('https://') || !p256dh || !auth) {
+          sendJson(res, 400, { error: 'INVALID_SUBSCRIPTION' });
+          return;
+        }
+
+        await store.upsertPushSubscription({
+          userId: user.id,
+          userName: user.name,
+          userEmail: user.email,
+          endpoint,
+          p256dh,
+          auth,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
+        const subs = await store.listPushSubscriptions(user.id);
+        sendJson(res, 200, { ok: true, subscribedCount: subs.length });
+        return;
+      }
+
+      if (method === 'DELETE' && pathname === '/api/push/subscribe') {
+        let endpoint = url.searchParams.get('endpoint')?.trim() ?? '';
+        if (!endpoint) {
+          try {
+            const body = await readJsonBody<{ endpoint?: string }>(req);
+            endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+          } catch {
+            // ignore empty body
+          }
+        }
+        if (!endpoint) {
+          sendJson(res, 400, { error: 'MISSING_ENDPOINT' });
+          return;
+        }
+        await store.deletePushSubscription(endpoint, user.id);
+        const subs = await store.listPushSubscriptions(user.id);
+        sendJson(res, 200, { ok: true, subscribedCount: subs.length });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/push/test') {
+        if (!pushDispatcher.isConfigured()) {
+          sendJson(res, 503, { error: 'PUSH_NOT_CONFIGURED' });
+          return;
+        }
+        const subs = await store.listPushSubscriptions(user.id);
+        if (subs.length === 0) {
+          sendJson(res, 400, { error: 'NO_SUBSCRIPTIONS' });
+          return;
+        }
+        const result = await dispatchPushToUser(store, pushDispatcher, user.id, {
+          title: 'Washy · Aviso de prueba',
+          body: 'Las notificaciones en este dispositivo están funcionando correctamente.',
+          url: '/settings',
+          tag: 'washy-test',
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // ---- Dominio principal ----
       if (method === 'GET' && pathname === '/api/bootstrap') {
         const data = await store.getBootstrapData(user.id);
         sendJson(res, 200, data);
@@ -560,129 +913,12 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
       }
 
       if (method === 'POST' && pathname === '/api/reconcile') {
-        const settings = await store.getEffectiveSettings(user.id);
-        const naggingProfile = (settings.naggingProfile as NaggingProfile) || 'MEDIUM';
-        const autoDoneDaysThreshold = settings.autoDoneDaysThreshold ?? 3;
-        const defaultWasherMins = settings.defaultWasherMins ?? 30;
-
-        const candidateBatches = await store.listCandidateBatchesForReconcile();
-        const nowMs = Date.now();
-        const notifications: Array<{
-          batchId: string;
-          action: 'NOTIFY_NEEDS_HANGING' | 'NOTIFY_SOAK_READY';
-          title: string;
-          body: string;
-          severity: string;
-        }> = [];
-
-        for (const batch of candidateBatches) {
-          const metadata = ((batch.metadata ?? {}) as Record<string, unknown>) as ReconcilableBatchMetadata;
-          let durationMins = defaultWasherMins;
-
-          if (batch.status === 'WASHING') {
-            const customDuration = await store.getBatchWashDurationMins(batch.id);
-            if (customDuration) durationMins = customDuration;
-          }
-
-          const decision = evaluateBatchReconciliation({
-            batch: {
-              id: batch.id,
-              status: batch.status,
-              createdAt: batch.createdAt,
-              metadata,
-            },
-            nowMs,
-            durationMins,
-            naggingProfile,
-            autoDoneDaysThreshold,
-          });
-
-          if (decision.action === 'AUTO_DONE_CHAIR_BUFFER') {
-            await store.updateBatch({
-              batchId: batch.id,
-              status: 'DONE',
-              metadata: metadata as Record<string, unknown>,
-            });
-            await store.insertBatchEvent({
-              batchId: batch.id,
-              eventType: 'SYSTEM_AUTO_DONE',
-              fromStatus: 'READY_TO_FOLD',
-              toStatus: 'DONE',
-              actorId: null,
-              metadata: {
-                note: 'Cierre automático sin culpa (tolerancia silla-clóset)',
-                idleDays: decision.idleDays,
-              },
-            });
-            continue;
-          }
-
-          if (
-            decision.action === 'NOTIFY_NEEDS_HANGING' &&
-            (!metadata.machineFinishedAt || !metadata.needsHangingAlert)
-          ) {
-            const updatedMeta: Record<string, unknown> = {
-              ...metadata,
-              machineFinishedAt: metadata.machineFinishedAt ?? decision.machineFinishedAt,
-              needsHangingAlert: true,
-            };
-            await store.updateBatch({
-              batchId: batch.id,
-              status: batch.status,
-              metadata: updatedMeta,
-            });
-            Object.assign(metadata, updatedMeta);
-          }
-
-          if (
-            (decision.action === 'NOTIFY_NEEDS_HANGING' || decision.action === 'NOTIFY_SOAK_READY') &&
-            decision.nagging.shouldNotify
-          ) {
-            const notifType =
-              decision.nagging.severity === 'CRITICAL'
-                ? 'CRITICAL'
-                : decision.nagging.severity === 'WARNING'
-                  ? 'NAGGING'
-                  : 'REMINDER';
-
-            const prevSent =
-              typeof metadata.naggingNotificationsSent === 'number'
-                ? metadata.naggingNotificationsSent
-                : 0;
-
-            const nextMeta: Record<string, unknown> = {
-              ...metadata,
-              naggingNotificationsSent: prevSent + 1,
-              lastReconciliationAlertAt: nowMs,
-            };
-            await store.updateBatch({
-              batchId: batch.id,
-              status: batch.status,
-              metadata: nextMeta,
-            });
-
-            await store.insertNotificationLog({
-              batchId: batch.id,
-              type: notifType,
-              scheduledFor: new Date(nowMs),
-              deliveredAt: null,
-              status: 'PENDING',
-            });
-
-            notifications.push({
-              batchId: batch.id,
-              action: decision.action,
-              title: decision.nagging.title,
-              body: decision.nagging.body,
-              severity: decision.nagging.severity,
-            });
-          }
-        }
-
-        sendJson(res, 200, {
-          reconciledCount: candidateBatches.length,
-          notifications,
+        const result = await runReconciliationPass({
+          store,
+          pushDispatcher,
+          fallbackUserId: user.id,
         });
+        sendJson(res, 200, result);
         return;
       }
 
@@ -765,12 +1001,36 @@ async function start(): Promise<void> {
   const authConfig = loadAuthConfig(process.env);
   validateAuthConfig(authConfig);
 
+  const vapidConfig = loadVapidConfig(process.env);
+  const pushDispatcher = createWebPushDispatcher(vapidConfig);
+
   const { db, pool } = await import('./db');
   await runMigrations(pool);
   await runSeed(db);
 
   const store = createPgStore(pool, db);
-  const handleRequest = createWashyRequestHandler({ authConfig, store, staticDir, port });
+  const handleRequest = createWashyRequestHandler({
+    authConfig,
+    store,
+    staticDir,
+    pushDispatcher,
+    port,
+  });
+
+  // Ticker interno cada 60s (sin Redis ni servicios extra; con guarda anti-solapamiento)
+  let reconciling = false;
+  const ticker = setInterval(() => {
+    if (reconciling) return;
+    reconciling = true;
+    runReconciliationPass({ store, pushDispatcher })
+      .catch((err) => {
+        console.error('[washy-api:ticker]', err instanceof Error ? err.message : err);
+      })
+      .finally(() => {
+        reconciling = false;
+      });
+  }, RECONCILE_INTERVAL_MS);
+  ticker.unref?.();
 
   const server = http.createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
@@ -785,7 +1045,7 @@ async function start(): Promise<void> {
 
   server.listen(port, '0.0.0.0', () => {
     console.log(
-      `[washy-api] Escuchando en http://localhost:${port} (authRequired=${authConfig.authRequired}, googleConfigured=${authConfig.googleConfigured})`
+      `[washy-api] Escuchando en http://localhost:${port} (authRequired=${authConfig.authRequired}, googleConfigured=${authConfig.googleConfigured}, pushConfigured=${pushDispatcher.isConfigured()})`
     );
   });
 }

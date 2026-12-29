@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadAuthConfig, SESSION_COOKIE_NAME, signPayload } from './auth';
+import type { PushDispatcher, PushPayload, PushSubscriptionRecord } from './push';
 import { createWashyRequestHandler } from './server';
 import { defaultSettings, type BatchCategoryRow, type BatchRow, type SettingsRow, type WashyStore } from './store';
 
@@ -12,8 +13,10 @@ interface TestMemoryState {
   batches: BatchRow[];
   batchCategories: BatchCategoryRow[];
   events: Array<{ batchId: string; eventType: string; fromStatus: string | null; toStatus: string }>;
-  notifications: Array<{ batchId: string; type: string }>;
+  notifications: Array<{ batchId: string; type: string; status: string }>;
   settings: Map<string, SettingsRow>;
+  pushSubscriptions: PushSubscriptionRecord[];
+  sentPushes: Array<{ endpoint: string; payload: PushPayload }>;
 }
 
 function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
@@ -23,6 +26,8 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
     events: [],
     notifications: [],
     settings: new Map(),
+    pushSubscriptions: [],
+    sentPushes: [],
   };
 
   const categories = [
@@ -91,7 +96,7 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
     },
     async listCandidateBatchesForReconcile() {
       return state.batches.filter((b) =>
-        b.status === 'WASHING' || b.status === 'SOAKING' || b.status === 'READY_TO_FOLD'
+        ['BACKLOG', 'SOAKING', 'WASHING', 'DRYING', 'READY_TO_FOLD'].includes(b.status)
       );
     },
     async getBatchWashDurationMins(batchId) {
@@ -104,15 +109,60 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
     async insertBatchEvent({ batchId, eventType, fromStatus, toStatus }) {
       state.events.push({ batchId, eventType, fromStatus: fromStatus ?? null, toStatus });
     },
-    async insertNotificationLog({ batchId, type }) {
-      state.notifications.push({ batchId, type });
+    async insertNotificationLog({ batchId, type, status }) {
+      state.notifications.push({ batchId, type, status: status ?? 'PENDING' });
     },
+    async listPushSubscriptions(userId) {
+      return userId
+        ? state.pushSubscriptions.filter((s) => s.userId === userId)
+        : [...state.pushSubscriptions];
+    },
+    async upsertPushSubscription({ userId, endpoint, p256dh, auth, userAgent }) {
+      const existing = state.pushSubscriptions.find((s) => s.endpoint === endpoint);
+      if (existing) {
+        existing.userId = userId;
+        existing.p256dh = p256dh;
+        existing.auth = auth;
+        existing.userAgent = userAgent;
+        return existing;
+      }
+      const created: PushSubscriptionRecord = {
+        id: `sub-${state.pushSubscriptions.length + 1}`,
+        userId,
+        endpoint,
+        p256dh,
+        auth,
+        userAgent,
+      };
+      state.pushSubscriptions.push(created);
+      return created;
+    },
+    async deletePushSubscription(endpoint, userId) {
+      state.pushSubscriptions = state.pushSubscriptions.filter(
+        (s) => !(s.endpoint === endpoint && (!userId || s.userId === userId))
+      );
+    },
+    async touchPushSubscription() {},
   };
 
   return { store, state };
 }
 
-async function startTestServer(opts: { authRequired: boolean; staticDir: string }) {
+function createMockPushDispatcher(state: TestMemoryState): PushDispatcher {
+  return {
+    isConfigured: () => true,
+    getPublicKey: () => 'BTestPublicKeyValue',
+    async send(sub, payload) {
+      if (sub.endpoint.includes('gone.example')) {
+        return { ok: false, gone: true, error: 'HTTP_410' };
+      }
+      state.sentPushes.push({ endpoint: sub.endpoint, payload });
+      return { ok: true };
+    },
+  };
+}
+
+async function startTestServer(opts: { authRequired: boolean; staticDir: string; withPush?: boolean }) {
   const { store, state } = createMemoryStore();
   const secret = 's'.repeat(64);
   const authConfig = loadAuthConfig({
@@ -124,7 +174,12 @@ async function startTestServer(opts: { authRequired: boolean; staticDir: string 
     APP_ORIGIN: 'http://127.0.0.1',
   });
 
-  const handler = createWashyRequestHandler({ authConfig, store, staticDir: opts.staticDir });
+  const handler = createWashyRequestHandler({
+    authConfig,
+    store,
+    staticDir: opts.staticDir,
+    pushDispatcher: opts.withPush ? createMockPushDispatcher(state) : undefined,
+  });
   const server = http.createServer((req, res) => {
     handler(req, res).catch(() => {
       if (!res.headersSent) {
@@ -157,7 +212,9 @@ describe('washy-api HTTP integration tests', () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'washy-api-test-'));
     staticDir = path.join(tmpRoot, 'dist');
     fs.mkdirSync(staticDir, { recursive: true });
-    fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><html><body>Washy SPA</body></html>');
+    fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><html lang="en"><head><title>washy-ui</title></head><body>Washy SPA</body></html>');
+    fs.writeFileSync(path.join(staticDir, 'manifest.json'), '{"name":"Washy"}');
+    fs.writeFileSync(path.join(staticDir, 'sw.js'), 'self.addEventListener("push",()=>{});');
     fs.writeFileSync(path.join(tmpRoot, 'secret.txt'), 'TOP_SECRET_DO_NOT_SERVE');
   });
 
@@ -178,6 +235,7 @@ describe('washy-api HTTP integration tests', () => {
         ['POST', '/api/batches'],
         ['GET', '/api/settings'],
         ['POST', '/api/reconcile'],
+        ['GET', '/api/push/public-key'],
       ] as const) {
         const resNoCookie = await fetch(`${srv.baseUrl}${endpoint}`, { method });
         expect(resNoCookie.status).toBe(401);
@@ -220,7 +278,6 @@ describe('washy-api HTTP integration tests', () => {
       const b1 = (await r1.json()).batch;
       expect(b1.metadata.batchNumber).toBe('T-001');
 
-      // 2ª tanda PERMITIDA porque la 1ª está en CUBETA
       const r2 = await fetch(`${srv.baseUrl}/api/batches`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -230,7 +287,6 @@ describe('washy-api HTTP integration tests', () => {
       const b2 = (await r2.json()).batch;
       expect(b2.metadata.batchNumber).toBe('T-002');
 
-      // 3ª tanda BLOQUEADA (lavadora ocupada + WIP=2)
       const r3 = await fetch(`${srv.baseUrl}/api/batches`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -239,7 +295,6 @@ describe('washy-api HTTP integration tests', () => {
       expect(r3.status).toBe(409);
       expect(await r3.json()).toMatchObject({ error: 'WIP_LIMIT_REACHED', washerBusy: true, activeCount: 2 });
 
-      // Si liberamos la lavadora pero seguimos en WIP=2, sigue bloqueado
       await fetch(`${srv.baseUrl}/api/batches/${b2.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -320,56 +375,150 @@ describe('washy-api HTTP integration tests', () => {
     }
   });
 
-  it('reconcilia WASHING vencida sin saltar a READY_TO_FOLD y auto-cierra READY_TO_FOLD tras el umbral', async () => {
-    const srv = await startTestServer({ authRequired: false, staticDir });
+  it('gestiona suscripciones Web Push, poda 410 y envía aviso de prueba', async () => {
+    const srv = await startTestServer({ authRequired: false, staticDir, withPush: true });
     try {
-      const now = Date.now();
-      const washRes = await fetch(`${srv.baseUrl}/api/batches`, {
+      const pk = await (await fetch(`${srv.baseUrl}/api/push/public-key`)).json();
+      expect(pk).toEqual({ configured: true, publicKey: 'BTestPublicKeyValue', subscribedCount: 0 });
+
+      const badSub = await fetch(`${srv.baseUrl}/api/push/subscribe`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          status: 'WASHING',
-          metadata: { expectedMachineFinishAt: now - 60 * 60 * 1000 },
-        }),
+        body: JSON.stringify({ endpoint: 'http://insecure.example/sub', keys: { p256dh: 'k1', auth: 'a1' } }),
       });
-      const washBatch = (await washRes.json()).batch;
+      expect(badSub.status).toBe(400);
 
-      const chairRes = await fetch(`${srv.baseUrl}/api/batches`, {
+      const okSub = await fetch(`${srv.baseUrl}/api/push/subscribe`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          status: 'READY_TO_FOLD',
-          metadata: { dryingFinishedAt: now - 4 * 24 * 60 * 60 * 1000 },
-        }),
+        body: JSON.stringify({ endpoint: 'https://push.example/ok', keys: { p256dh: 'k1', auth: 'a1' } }),
       });
-      const chairBatch = (await chairRes.json()).batch;
+      expect(okSub.status).toBe(200);
+      expect(await okSub.json()).toEqual({ ok: true, subscribedCount: 1 });
 
-      const recRes = await fetch(`${srv.baseUrl}/api/reconcile`, { method: 'POST' });
-      expect(recRes.status).toBe(200);
-      const recJson = await recRes.json();
-      expect(recJson.reconciledCount).toBe(2);
-      expect(recJson.notifications.length).toBe(1);
-      expect(recJson.notifications[0].batchId).toBe(washBatch.id);
+      await fetch(`${srv.baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: 'https://gone.example/old', keys: { p256dh: 'k2', auth: 'a2' } }),
+      });
 
-      const washAfter = srv.state.batches.find((b) => b.id === washBatch.id)!;
-      expect(washAfter.status).toBe('WASHING');
-      expect((washAfter.metadata as Record<string, unknown>).needsHangingAlert).toBe(true);
-      expect(srv.state.notifications.length).toBe(1);
+      const testPush = await fetch(`${srv.baseUrl}/api/push/test`, { method: 'POST' });
+      expect(testPush.status).toBe(200);
+      expect(await testPush.json()).toEqual({ sent: 1, failed: 0, pruned: 1 });
+      expect(srv.state.pushSubscriptions.length).toBe(1);
+      expect(srv.state.sentPushes[0]?.payload.url).toBe('/settings');
 
-      const chairAfter = srv.state.batches.find((b) => b.id === chairBatch.id)!;
-      expect(chairAfter.status).toBe('DONE');
-      expect(srv.state.events.some((e) => e.batchId === chairBatch.id && e.eventType === 'SYSTEM_AUTO_DONE')).toBe(true);
+      const del = await fetch(`${srv.baseUrl}/api/push/subscribe`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: 'https://push.example/ok' }),
+      });
+      expect(del.status).toBe(200);
+      expect(await del.json()).toEqual({ ok: true, subscribedCount: 0 });
     } finally {
       await srv.close();
     }
   });
 
-  it('sirve la SPA en rutas cliente y bloquea path traversal fuera de staticDir', async () => {
+  it('reconcilia con cooldown determinista (WASHING, DRYING, BACKLOG agendado) y Auto-Done', async () => {
+    const srv = await startTestServer({ authRequired: false, staticDir, withPush: true });
+    try {
+      await fetch(`${srv.baseUrl}/api/push/subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: 'https://push.example/device', keys: { p256dh: 'k1', auth: 'a1' } }),
+      });
+
+      const now = Date.now();
+      const washBatch = (
+        await (
+          await fetch(`${srv.baseUrl}/api/batches`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: 'WASHING',
+              metadata: { expectedMachineFinishAt: now - 60 * 60 * 1000 },
+            }),
+          })
+        ).json()
+      ).batch;
+
+      const dryBatch = (
+        await (
+          await fetch(`${srv.baseUrl}/api/batches`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: 'DRYING',
+              metadata: { dryingStartedAt: now - 5 * 60 * 60 * 1000, estimatedDryingMins: 180 },
+            }),
+          })
+        ).json()
+      ).batch;
+
+      const schedBatch = (
+        await (
+          await fetch(`${srv.baseUrl}/api/batches`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: 'BACKLOG',
+              metadata: { calendarScheduledAt: new Date(now - 5 * 60 * 1000).toISOString() },
+            }),
+          })
+        ).json()
+      ).batch;
+
+      const chairBatch = (
+        await (
+          await fetch(`${srv.baseUrl}/api/batches`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: 'READY_TO_FOLD',
+              metadata: { dryingFinishedAt: now - 4 * 24 * 60 * 60 * 1000 },
+            }),
+          })
+        ).json()
+      ).batch;
+
+      const rec1 = await (await fetch(`${srv.baseUrl}/api/reconcile`, { method: 'POST' })).json();
+      expect(rec1.reconciledCount).toBe(4);
+      expect(rec1.notifications.length).toBe(3);
+      expect(srv.state.sentPushes.length).toBe(3);
+
+      // 2ª llamada inmediata: cooldown determinista bloquea reenvíos y duplicados
+      const rec2 = await (await fetch(`${srv.baseUrl}/api/reconcile`, { method: 'POST' })).json();
+      expect(rec2.notifications.length).toBe(0);
+      expect(srv.state.sentPushes.length).toBe(3);
+
+      expect(srv.state.batches.find((b) => b.id === washBatch.id)?.status).toBe('WASHING');
+      expect(srv.state.batches.find((b) => b.id === dryBatch.id)?.status).toBe('DRYING');
+      expect(srv.state.batches.find((b) => b.id === schedBatch.id)?.status).toBe('BACKLOG');
+      expect(srv.state.batches.find((b) => b.id === chairBatch.id)?.status).toBe('DONE');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('sirve manifest.json, sw.js, SPA y bloquea path traversal fuera de staticDir', async () => {
     const srv = await startTestServer({ authRequired: false, staticDir });
     try {
+      const manifest = await fetch(`${srv.baseUrl}/manifest.json`);
+      expect(manifest.status).toBe(200);
+      expect(manifest.headers.get('content-type')).toContain('application/manifest+json');
+
+      const sw = await fetch(`${srv.baseUrl}/sw.js`);
+      expect(sw.status).toBe(200);
+      expect(sw.headers.get('cache-control')).toBe('no-cache');
+
       const spa = await fetch(`${srv.baseUrl}/batch/123`);
       expect(spa.status).toBe(200);
-      expect(await spa.text()).toContain('Washy SPA');
+      const spaHtml = await spa.text();
+      expect(spaHtml).toContain('Washy SPA');
+      expect(spaHtml).toContain('lang="es"');
+      expect(spaHtml).toContain('<title>Washy</title>');
+      expect(spaHtml).toContain('rel="manifest"');
 
       const traversalRaw = await new Promise<{ status: number; body: string }>((resolve, reject) => {
         const req = http.request(

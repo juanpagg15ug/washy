@@ -3,6 +3,7 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-nati
 import { useRouter } from 'expo-router';
 import {
   Bell,
+  BellOff,
   Calendar,
   ChevronLeft,
   Clock,
@@ -10,6 +11,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Sun,
@@ -22,7 +24,19 @@ import {
   RitualScreenShell,
 } from '../src/components/ui';
 import { useAuth } from '../src/shared/auth/AuthProvider';
-import { fetchSettings, saveSettings } from '../src/shared/lib/api';
+import {
+  fetchPushPublicKey,
+  fetchSettings,
+  saveSettings,
+  sendTestPush,
+} from '../src/shared/lib/api';
+import {
+  disableWebPushOnDevice,
+  enableWebPushOnDevice,
+  getCurrentWebPushEndpoint,
+  getWebNotificationPermission,
+  isWebPushSupported,
+} from '../src/shared/lib/push';
 import { formatNaggingProfileLabel } from '../src/shared/lib/plainLanguage';
 import { useTheme } from '../src/shared/theme/ThemeProvider';
 import { iconTokens, layout, radius, spacing, typography, type ThemeMode } from '../src/shared/theme/tokens';
@@ -41,6 +55,29 @@ export default function SettingsScreen() {
   const [profile, setProfile] = useState<ReminderProfile>('MEDIUM');
   const [autoDoneDaysThreshold, setAutoDoneDaysThreshold] = useState<number>(3);
   const [defaultWasherMins, setDefaultWasherMins] = useState<number>(30);
+
+  const [pushConfigured, setPushConfigured] = useState(false);
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushNotice, setPushNotice] = useState<{
+    tone: 'success' | 'warning' | 'error' | 'info';
+    message: string;
+  } | null>(null);
+  const pushSupported = isWebPushSupported();
+
+  const refreshPushState = useCallback(async () => {
+    try {
+      const [keyInfo, endpoint] = await Promise.all([
+        fetchPushPublicKey(),
+        getCurrentWebPushEndpoint(),
+      ]);
+      setPushConfigured(Boolean(keyInfo.configured));
+      setPushSubscribed(Boolean(endpoint));
+    } catch {
+      setPushConfigured(false);
+      setPushSubscribed(false);
+    }
+  }, []);
 
   const loadSettings = useCallback(async () => {
     setLoading(true);
@@ -65,7 +102,93 @@ export default function SettingsScreen() {
 
   useEffect(() => {
     loadSettings();
-  }, [loadSettings]);
+    refreshPushState();
+  }, [loadSettings, refreshPushState]);
+
+  const handleEnablePush = async () => {
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      await enableWebPushOnDevice();
+      setPushSubscribed(true);
+      setPushNotice({
+        tone: 'success',
+        message: 'Avisos activados en este dispositivo. Puedes enviar una prueba ahora.',
+      });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      if (code === 'PERMISSION_DENIED') {
+        setPushNotice({
+          tone: 'warning',
+          message: 'El navegador bloqueó el permiso de avisos. Actívalo en la configuración del sitio.',
+        });
+      } else if (code === 'PUSH_NOT_CONFIGURED') {
+        setPushNotice({
+          tone: 'warning',
+          message: 'El servidor aún no tiene claves para avisos en este dispositivo.',
+        });
+      } else if (code === 'UNSUPPORTED') {
+        setPushNotice({
+          tone: 'info',
+          message: 'Este navegador no soporta avisos en segundo plano. Prueba desde Chrome en Android o Windows.',
+        });
+      } else {
+        setPushNotice({
+          tone: 'error',
+          message: 'No pudimos activar los avisos en este dispositivo. Intenta de nuevo.',
+        });
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleDisablePush = async () => {
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      await disableWebPushOnDevice();
+      setPushSubscribed(false);
+      setPushNotice({
+        tone: 'success',
+        message: 'Avisos desactivados en este dispositivo.',
+      });
+    } catch {
+      setPushNotice({
+        tone: 'error',
+        message: 'No pudimos desactivar los avisos. Intenta de nuevo.',
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      const res = await sendTestPush();
+      if (res.sent > 0) {
+        setPushNotice({
+          tone: 'success',
+          message: 'Aviso de prueba enviado. Revisa la barra de notificaciones.',
+        });
+      } else {
+        setPushNotice({
+          tone: 'warning',
+          message: 'No se pudo entregar el aviso de prueba. Intenta volver a activarlos.',
+        });
+        await refreshPushState();
+      }
+    } catch {
+      setPushNotice({
+        tone: 'error',
+        message: 'No pudimos enviar el aviso de prueba. Intenta de nuevo.',
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -292,7 +415,88 @@ export default function SettingsScreen() {
             onPress={handleSave}
           />
 
-          {/* Sección 4 · Cuenta y acceso */}
+          {/* Sección 4 · Avisos en este dispositivo */}
+          <View style={styles.section}>
+            <Text style={[typography.section, { color: colors.ink }]} accessibilityRole="header">
+              Avisos en este dispositivo
+            </Text>
+            <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
+              <View style={styles.boxHeader}>
+                {pushSubscribed ? (
+                  <Bell size={iconTokens.md} color={colors.accent} strokeWidth={iconTokens.strokeWidth} />
+                ) : (
+                  <BellOff size={iconTokens.md} color={colors.muted} strokeWidth={iconTokens.strokeWidth} />
+                )}
+                <Text style={[typography.label, { color: colors.ink }]}>
+                  {pushSubscribed ? 'Avisos activos aquí' : 'Avisos sin activar aquí'}
+                </Text>
+              </View>
+              <Text style={[typography.body, { color: colors.muted }]}>
+                {!pushSupported
+                  ? 'Este navegador no admite avisos con la pestaña cerrada.'
+                  : !pushConfigured
+                    ? 'Aún falta configurar los avisos en el servidor.'
+                    : getWebNotificationPermission() === 'denied'
+                      ? 'Los avisos están bloqueados por el navegador. Permítelos en la configuración del sitio.'
+                      : 'Recibe recordatorios en Android o Windows incluso con la pestaña cerrada.'}
+              </Text>
+
+              {pushNotice ? (
+                <InlineNotice
+                  tone={pushNotice.tone}
+                  message={pushNotice.message}
+                  onDismiss={() => setPushNotice(null)}
+                />
+              ) : null}
+
+              {pushSupported && pushConfigured ? (
+                <View style={styles.group}>
+                  {pushSubscribed ? (
+                    <>
+                      <PhysicalButton
+                        label="Enviar aviso de prueba"
+                        variant="secondary"
+                        size="compact"
+                        loading={pushBusy}
+                        icon={
+                          <Send
+                            size={iconTokens.sm}
+                            color={colors.ink}
+                            strokeWidth={iconTokens.strokeWidth}
+                          />
+                        }
+                        onPress={handleTestPush}
+                      />
+                      <PhysicalButton
+                        label="Desactivar en este dispositivo"
+                        variant="ghost"
+                        size="compact"
+                        disabled={pushBusy}
+                        onPress={handleDisablePush}
+                      />
+                    </>
+                  ) : (
+                    <PhysicalButton
+                      label="Activar avisos en este dispositivo"
+                      variant="secondary"
+                      size="compact"
+                      loading={pushBusy}
+                      icon={
+                        <Bell
+                          size={iconTokens.sm}
+                          color={colors.ink}
+                          strokeWidth={iconTokens.strokeWidth}
+                        />
+                      }
+                      onPress={handleEnablePush}
+                    />
+                  )}
+                </View>
+              ) : null}
+            </View>
+          </View>
+
+          {/* Sección 5 · Cuenta y acceso */}
           <View style={styles.section}>
             <Text style={[typography.section, { color: colors.ink }]} accessibilityRole="header">
               Cuenta y acceso

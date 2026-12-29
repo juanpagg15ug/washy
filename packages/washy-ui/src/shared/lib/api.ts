@@ -211,3 +211,32 @@ export async function saveSettings(input: {
   });
   return res.settings;
 }
+
+export function fetchPushPublicKey(): Promise<{
+  configured: boolean;
+  publicKey: string | null;
+  subscribedCount: number;
+}> {
+  return apiFetch('/api/push/public-key');
+}
+
+export function subscribePush(input: {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}): Promise<{ ok: boolean; subscribedCount: number }> {
+  return apiFetch('/api/push/subscribe', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function unsubscribePush(endpoint: string): Promise<{ ok: boolean; subscribedCount: number }> {
+  return apiFetch('/api/push/subscribe', {
+    method: 'DELETE',
+    body: JSON.stringify({ endpoint }),
+  });
+}
+
+export function sendTestPush(): Promise<{ sent: number; failed: number; pruned: number }> {
+  return apiFetch('/api/push/test', { method: 'POST' });
+}

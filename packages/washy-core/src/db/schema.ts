@@ -130,3 +130,16 @@ export const notificationLogs = pgTable('notification_logs', {
   deliveredAt: timestamp('delivered_at', { withTimezone: true }),
   status: text('status', { enum: notificationStatusEnum }).default('PENDING').notNull(),
 });
+
+export const pushSubscriptions = pgTable('push_subscriptions', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  endpoint: text('endpoint').notNull().unique(),
+  p256dh: text('p256dh').notNull(),
+  auth: text('auth').notNull(),
+  userAgent: text('user_agent'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+});

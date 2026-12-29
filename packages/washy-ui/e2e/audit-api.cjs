@@ -212,6 +212,29 @@ async function installAuditApi(page, options = {}) {
       return;
     }
 
+    if (method === 'GET' && pathname === '/api/push/public-key') {
+      await route.fulfill({
+        status: 200,
+        json: { configured: false, publicKey: null, subscribedCount: 0 },
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/push/subscribe') {
+      await route.fulfill({ status: 200, json: { ok: true, subscribedCount: 1 } });
+      return;
+    }
+
+    if (method === 'DELETE' && pathname === '/api/push/subscribe') {
+      await route.fulfill({ status: 200, json: { ok: true, subscribedCount: 0 } });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/push/test') {
+      await route.fulfill({ status: 200, json: { sent: 1, failed: 0, pruned: 0 } });
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/settings') {
       await route.fulfill({ status: 200, json: { settings: state.settings } });
       return;
