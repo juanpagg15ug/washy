@@ -203,6 +203,7 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
         expiresAt: expiresAt !== undefined ? expiresAt : (existing?.expiresAt ?? null),
         scope: scope !== undefined ? scope : (existing?.scope ?? null),
         calendarId: 'primary',
+        eventTag: null,
         enabled: enabled !== undefined ? enabled : (existing?.enabled ?? true),
         lastSyncedAt: existing?.lastSyncedAt ?? null,
         lastError: null,
@@ -214,6 +215,8 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
       userId,
       accessToken,
       expiresAt,
+      calendarId,
+      eventTag,
       enabled,
       lastSyncedAt,
       lastError,
@@ -222,6 +225,8 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
       if (!existing) return null;
       if (accessToken !== undefined) existing.accessToken = accessToken;
       if (expiresAt !== undefined) existing.expiresAt = expiresAt;
+      if (calendarId !== undefined) existing.calendarId = calendarId;
+      if (eventTag !== undefined) existing.eventTag = eventTag;
       if (enabled !== undefined) existing.enabled = enabled;
       if (lastSyncedAt !== undefined) existing.lastSyncedAt = lastSyncedAt;
       if (lastError !== undefined) existing.lastError = lastError;
@@ -756,11 +761,13 @@ describe('washy-api HTTP integration tests', () => {
       batchId: 'b-1',
       batchNumber: 'T-007',
       label: 'Toallas',
+      eventTag: 'hogar',
       scheduledAtIso: '2026-12-30T16:00:00.000Z',
       durationMins: 45,
       appOrigin: 'https://washy.juanpagilg.site',
     });
-    expect(payload.summary).toBe('Lavado · T-007 · Toallas');
+    expect(payload.summary).toBe('Lavado · T-007 · Toallas #hogar');
+    expect(payload.description).toContain('Etiqueta: #hogar');
     expect(payload.description).toContain('https://washy.juanpagilg.site/batch/b-1');
     expect(payload.end.dateTime).toBe('2026-12-30T16:45:00.000Z');
 
@@ -793,6 +800,7 @@ describe('washy-api HTTP integration tests', () => {
         expiresAt: new Date(Date.now() + 3600 * 1000),
         scope: `openid email ${GOOGLE_CALENDAR_SCOPE}`,
         calendarId: 'primary',
+        eventTag: null,
         enabled: true,
         lastSyncedAt: null,
         lastError: null,
@@ -831,7 +839,7 @@ describe('washy-api HTTP integration tests', () => {
           body: JSON.stringify({ enabled: false }),
         })
       ).json();
-      expect(pauseRes).toEqual({ ok: true, enabled: false });
+      expect(pauseRes).toMatchObject({ ok: true, enabled: false });
 
       const delRes = await (
         await fetch(`${srv.baseUrl}/api/calendar/connection`, { method: 'DELETE' })

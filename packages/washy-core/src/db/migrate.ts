@@ -118,11 +118,14 @@ export async function runMigrations(pool: Pool): Promise<void> {
       expires_at TIMESTAMPTZ,
       scope TEXT,
       calendar_id TEXT NOT NULL DEFAULT 'primary',
+      event_tag TEXT,
       enabled BOOLEAN NOT NULL DEFAULT TRUE,
       last_synced_at TIMESTAMPTZ,
       last_error TEXT,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE google_calendar_connections ADD COLUMN IF NOT EXISTS event_tag TEXT;
   `);
 }
 

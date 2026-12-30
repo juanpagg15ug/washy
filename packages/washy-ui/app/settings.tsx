@@ -43,6 +43,7 @@ import {
   syncCalendarNow,
   testPushDevice,
   updateCalendarEnabled,
+  updateCalendarSettings,
   updatePushDevice,
   type GoogleCalendarStatus,
   type WashyPushDevice,
@@ -104,6 +105,7 @@ export default function SettingsScreen() {
   const pushSupported = isWebPushSupported();
 
   const [calStatus, setCalStatus] = useState<GoogleCalendarStatus | null>(null);
+  const [calTagInput, setCalTagInput] = useState('');
   const [calBusy, setCalBusy] = useState(false);
   const [calNotice, setCalNotice] = useState<{
     tone: 'success' | 'warning' | 'error' | 'info';
@@ -114,6 +116,7 @@ export default function SettingsScreen() {
     try {
       const status = await fetchCalendarStatus();
       setCalStatus(status);
+      setCalTagInput(status.eventTag ?? '');
     } catch {
       setCalStatus(null);
     }
@@ -401,6 +404,29 @@ export default function SettingsScreen() {
       setCalNotice({
         tone: 'error',
         message: 'No pudimos sincronizar con Google Calendar. Intenta de nuevo.',
+      });
+    } finally {
+      setCalBusy(false);
+    }
+  };
+
+  const handleSaveCalendarTag = async () => {
+    setCalBusy(true);
+    setCalNotice(null);
+    const trimmed = calTagInput.trim();
+    try {
+      const res = await updateCalendarSettings({ eventTag: trimmed || null });
+      await refreshCalendarState();
+      setCalNotice({
+        tone: 'success',
+        message: res.eventTag
+          ? `Etiqueta guardada: ${res.eventTag}. Se agregará a tus eventos en Calendar y Sunsama.`
+          : 'Se quitó la etiqueta de los eventos.',
+      });
+    } catch {
+      setCalNotice({
+        tone: 'error',
+        message: 'No pudimos guardar la etiqueta.',
       });
     } finally {
       setCalBusy(false);
@@ -1052,7 +1078,47 @@ export default function SettingsScreen() {
 
               {calStatus?.oauthConfigured ? (
                 calStatus.connected ? (
-                  <View style={styles.deviceActions}>
+                  <View style={styles.group}>
+                    <View style={styles.renameRow}>
+                      <Text style={[typography.meta, { color: colors.muted }]}>
+                        Etiqueta para Sunsama (opcional, ej. #hogar)
+                      </Text>
+                      <TextInput
+                        value={calTagInput}
+                        onChangeText={setCalTagInput}
+                        placeholder="#hogar"
+                        placeholderTextColor={colors.muted}
+                        maxLength={40}
+                        accessibilityLabel="Etiqueta de canal para Sunsama"
+                        style={[
+                          typography.body,
+                          styles.renameInput,
+                          {
+                            color: colors.ink,
+                            backgroundColor: colors.surfaceElevated,
+                            borderColor: colors.borderInteractive,
+                          },
+                        ]}
+                      />
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Guardar etiqueta para Sunsama"
+                        disabled={calBusy}
+                        onPress={handleSaveCalendarTag}
+                        style={[
+                          styles.deviceActionBtn,
+                          {
+                            backgroundColor: colors.surfaceElevated,
+                            borderColor: colors.borderInteractive,
+                            alignSelf: 'flex-start',
+                          },
+                        ]}
+                      >
+                        <Text style={[typography.meta, { color: colors.ink }]}>Guardar etiqueta</Text>
+                      </Pressable>
+                    </View>
+
+                    <View style={styles.deviceActions}>
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="Sincronizar tandas agendadas con Google Calendar"
@@ -1116,6 +1182,7 @@ export default function SettingsScreen() {
                       />
                       <Text style={[typography.meta, { color: colors.statusAlertInk }]}>Desconectar</Text>
                     </Pressable>
+                    </View>
                   </View>
                 ) : (
                   <PhysicalButton

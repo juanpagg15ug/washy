@@ -286,6 +286,8 @@ export interface GoogleCalendarStatus {
   connected: boolean;
   enabled: boolean;
   hasCalendarScope: boolean;
+  calendarId?: string;
+  eventTag?: string | null;
   lastSyncedAt: string | null;
   lastError: string | null;
   upcomingSyncedCount: number;
@@ -299,11 +301,19 @@ export function fetchCalendarStatus(): Promise<GoogleCalendarStatus> {
   return apiFetch('/api/calendar/status');
 }
 
-export function updateCalendarEnabled(enabled: boolean): Promise<{ ok: boolean; enabled: boolean }> {
+export function updateCalendarSettings(patch: {
+  enabled?: boolean;
+  eventTag?: string | null;
+  calendarId?: string;
+}): Promise<{ ok: boolean; enabled: boolean; calendarId: string; eventTag: string | null }> {
   return apiFetch('/api/calendar/status', {
     method: 'PATCH',
-    body: JSON.stringify({ enabled }),
+    body: JSON.stringify(patch),
   });
+}
+
+export function updateCalendarEnabled(enabled: boolean): Promise<{ ok: boolean; enabled: boolean }> {
+  return updateCalendarSettings({ enabled });
 }
 
 export function syncCalendarNow(): Promise<{

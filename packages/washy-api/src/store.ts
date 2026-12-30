@@ -102,6 +102,8 @@ export interface WashyStore {
     userId: string;
     accessToken?: string | null;
     expiresAt?: Date | null;
+    calendarId?: string;
+    eventTag?: string | null;
     enabled?: boolean;
     lastSyncedAt?: Date | null;
     lastError?: string | null;
@@ -480,6 +482,7 @@ export function createPgStore(
         expiresAt: r.expiresAt ?? null,
         scope: r.scope ?? null,
         calendarId: r.calendarId || 'primary',
+        eventTag: r.eventTag ?? null,
         enabled: r.enabled ?? true,
         lastSyncedAt: r.lastSyncedAt ?? null,
         lastError: r.lastError ?? null,
@@ -528,6 +531,7 @@ export function createPgStore(
           expiresAt: updated.expiresAt ?? null,
           scope: updated.scope ?? null,
           calendarId: updated.calendarId || 'primary',
+          eventTag: updated.eventTag ?? null,
           enabled: updated.enabled ?? true,
           lastSyncedAt: updated.lastSyncedAt ?? null,
           lastError: updated.lastError ?? null,
@@ -557,6 +561,7 @@ export function createPgStore(
         expiresAt: inserted.expiresAt ?? null,
         scope: inserted.scope ?? null,
         calendarId: inserted.calendarId || 'primary',
+        eventTag: inserted.eventTag ?? null,
         enabled: inserted.enabled ?? true,
         lastSyncedAt: inserted.lastSyncedAt ?? null,
         lastError: inserted.lastError ?? null,
@@ -566,6 +571,8 @@ export function createPgStore(
       userId,
       accessToken,
       expiresAt,
+      calendarId,
+      eventTag,
       enabled,
       lastSyncedAt,
       lastError,
@@ -582,6 +589,8 @@ export function createPgStore(
         .set({
           accessToken: accessToken !== undefined ? accessToken : current.accessToken,
           expiresAt: expiresAt !== undefined ? expiresAt : current.expiresAt,
+          calendarId: calendarId !== undefined ? calendarId : current.calendarId,
+          eventTag: eventTag !== undefined ? eventTag : current.eventTag,
           enabled: enabled !== undefined ? enabled : current.enabled,
           lastSyncedAt: lastSyncedAt !== undefined ? lastSyncedAt : current.lastSyncedAt,
           lastError: lastError !== undefined ? lastError : current.lastError,
@@ -596,6 +605,7 @@ export function createPgStore(
         expiresAt: updated.expiresAt ?? null,
         scope: updated.scope ?? null,
         calendarId: updated.calendarId || 'primary',
+        eventTag: updated.eventTag ?? null,
         enabled: updated.enabled ?? true,
         lastSyncedAt: updated.lastSyncedAt ?? null,
         lastError: updated.lastError ?? null,

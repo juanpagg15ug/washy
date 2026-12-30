@@ -34,6 +34,7 @@ import {
   createGoogleCalendarClient,
   createNoopCalendarClient,
   GOOGLE_CALENDAR_SCOPE,
+  normalizeEventTag,
   type CalendarSyncClient,
 } from './calendar';
 import {
@@ -449,6 +450,7 @@ async function syncBatchWithCalendar(input: {
         batchId: batch.id,
         batchNumber: typeof meta.batchNumber === 'string' ? meta.batchNumber : null,
         label: typeof meta.label === 'string' ? meta.label : null,
+        eventTag: conn.eventTag,
         scheduledAtIso,
         durationMins: Math.max(30, settings.defaultWasherMins ?? 60),
         existingEventId,
@@ -1058,6 +1060,8 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
           connected: Boolean(conn),
           enabled: conn ? conn.enabled : false,
           hasCalendarScope: hasCalendarScope(conn?.scope),
+          calendarId: conn?.calendarId || 'primary',
+          eventTag: conn?.eventTag ?? null,
           lastSyncedAt: conn?.lastSyncedAt ? conn.lastSyncedAt.toISOString() : null,
           lastError: conn?.lastError ?? null,
           upcomingSyncedCount,
@@ -1066,27 +1070,46 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
       }
 
       if (method === 'PATCH' && pathname === '/api/calendar/status') {
-        let body: { enabled?: boolean };
+        let body: { enabled?: boolean; eventTag?: string | null; calendarId?: string };
         try {
           body = await readJsonBody(req);
         } catch {
           sendJson(res, 400, { error: 'INVALID_JSON' });
           return;
         }
-        if (typeof body.enabled !== 'boolean') {
+        const nextEnabled = typeof body.enabled === 'boolean' ? body.enabled : undefined;
+        const nextEventTag =
+          body.eventTag === null
+            ? null
+            : typeof body.eventTag === 'string'
+              ? normalizeEventTag(body.eventTag)
+              : undefined;
+        const nextCalendarId =
+          typeof body.calendarId === 'string' && body.calendarId.trim().length > 0
+            ? body.calendarId.trim().slice(0, 128)
+            : undefined;
+
+        if (nextEnabled === undefined && nextEventTag === undefined && nextCalendarId === undefined) {
           sendJson(res, 400, { error: 'INVALID_INPUT' });
           return;
         }
         const updated = await store.updateGoogleCalendarSyncState({
           userId: user.id,
-          enabled: body.enabled,
-          lastError: body.enabled ? null : undefined,
+          enabled: nextEnabled,
+          eventTag: nextEventTag,
+          calendarId: nextCalendarId,
+          lastError: nextEnabled === true ? null : undefined,
         });
         if (!updated) {
           sendJson(res, 404, { error: 'NOT_CONNECTED' });
           return;
         }
-        sendJson(res, 200, { ok: true, enabled: updated.enabled });
+        sendJson(res, 200, {
+          ok: true,
+          enabled: updated.enabled,
+          calendarId: updated.calendarId,
+          eventTag: updated.eventTag,
+        });
         return;
       }
 

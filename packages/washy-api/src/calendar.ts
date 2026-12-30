@@ -9,6 +9,7 @@ export interface GoogleCalendarConnectionRecord {
   expiresAt: Date | null;
   scope: string | null;
   calendarId: string;
+  eventTag: string | null;
   enabled: boolean;
   lastSyncedAt: Date | null;
   lastError: string | null;
@@ -23,6 +24,7 @@ export interface CalendarEventSyncInput {
   batchId: string;
   batchNumber?: string | null;
   label?: string | null;
+  eventTag?: string | null;
   scheduledAtIso: string;
   durationMins?: number;
   existingEventId?: string | null;
@@ -40,6 +42,36 @@ export interface CalendarSyncClient {
   ): Promise<{ ok: boolean; updatedToken?: CalendarTokenUpdate }>;
 }
 
+export function normalizeEventTag(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/\s+/g, '');
+  if (!cleaned) return null;
+  const withHash = cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
+  return withHash.slice(0, 40);
+}
+
+async function readGoogleErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const json = (await res.json()) as {
+      error?: { message?: string; status?: string; errors?: Array<{ reason?: string; message?: string }> };
+    };
+    const reason = json?.error?.errors?.[0]?.reason;
+    const message = json?.error?.message || json?.error?.errors?.[0]?.message;
+    if (reason === 'accessNotConfigured' || (message && message.includes('has not been used in project'))) {
+      return 'La API de Google Calendar no estaba habilitada en Google Cloud (washy-os-app).';
+    }
+    if (reason === 'insufficientPermissions') {
+      return 'Falta permiso de Google Calendar. Desconecta y vuelve a conectar.';
+    }
+    if (message) {
+      return `${fallback} (${message})`;
+    }
+  } catch {
+    // ignore non-JSON body
+  }
+  return fallback;
+}
+
 export function buildCalendarEventPayload(input: CalendarEventSyncInput) {
   const startDate = new Date(input.scheduledAtIso);
   if (Number.isNaN(startDate.getTime())) {
@@ -55,15 +87,21 @@ export function buildCalendarEventPayload(input: CalendarEventSyncInput) {
     (input.label && input.label.trim()) ||
     (input.batchNumber && input.batchNumber.trim()) ||
     'Tanda agendada';
-  const summary = input.batchNumber && input.label?.trim()
+  const baseSummary = input.batchNumber && input.label?.trim()
     ? `Lavado · ${input.batchNumber.trim()} · ${input.label.trim()}`
     : `Lavado · ${displayName}`;
+  const tag = normalizeEventTag(input.eventTag);
+  const summary = tag ? `${baseSummary} ${tag}` : baseSummary;
 
   const link = `${input.appOrigin.replace(/\/+$/, '')}/batch/${encodeURIComponent(input.batchId)}`;
-  const description = [
+  const descriptionLines = [
     'Tanda agendada desde Washy.',
     `Abrir en Washy: ${link}`,
-  ].join('\n');
+  ];
+  if (tag) {
+    descriptionLines.push(`Etiqueta: ${tag}`);
+  }
+  const description = descriptionLines.join('\n');
 
   return {
     summary,
@@ -144,7 +182,12 @@ export function createGoogleCalendarClient(authConfig: AuthConfig): CalendarSync
           return { eventId: data.id || input.existingEventId, updatedToken };
         }
         if (patchRes.status !== 404 && patchRes.status !== 410) {
-          throw new Error(`Error al actualizar el evento en Google Calendar (HTTP ${patchRes.status}).`);
+          throw new Error(
+            await readGoogleErrorMessage(
+              patchRes,
+              `Error al actualizar el evento en Google Calendar (HTTP ${patchRes.status}).`
+            )
+          );
         }
       }
 
@@ -155,7 +198,12 @@ export function createGoogleCalendarClient(authConfig: AuthConfig): CalendarSync
         body: JSON.stringify(payload),
       });
       if (!createRes.ok) {
-        throw new Error(`Error al crear el evento en Google Calendar (HTTP ${createRes.status}).`);
+        throw new Error(
+          await readGoogleErrorMessage(
+            createRes,
+            `Error al crear el evento en Google Calendar (HTTP ${createRes.status}).`
+          )
+        );
       }
       const created = (await createRes.json()) as { id?: string };
       if (!created.id) {
@@ -175,7 +223,12 @@ export function createGoogleCalendarClient(authConfig: AuthConfig): CalendarSync
       if (res.ok || res.status === 404 || res.status === 410) {
         return { ok: true, updatedToken };
       }
-      throw new Error(`Error al quitar el evento de Google Calendar (HTTP ${res.status}).`);
+      throw new Error(
+        await readGoogleErrorMessage(
+          res,
+          `Error al quitar el evento de Google Calendar (HTTP ${res.status}).`
+        )
+      );
     },
   };
 }
