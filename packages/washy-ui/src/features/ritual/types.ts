@@ -4,6 +4,8 @@ export type RitualStep =
   | 'TIME_CHECK'
   | 'ANCHOR'
   | 'CLASSIFICATION'
+  | 'TRANSPORT_TO_WASHER'
+  | 'LOAD_WASHER'
   | 'SOAKING'
   | 'WASHING'
   | 'HANGING'
@@ -23,11 +25,13 @@ export interface WashyBatchMetadata extends ReconcilableBatchMetadata {
   energyLevel?: EnergyLevel;
   categoryName?: string;
   categoryId?: string;
+  plannedDurationMins?: number;
   closureGoal?: ClosureGoal;
   machineFinishedAt?: number;
   needsHangingAlert?: boolean;
   soakingLocation?: SoakingLocation;
   foldingStartedAt?: number;
+  cameFromTransportBox?: boolean;
   intentionType?: string;
   calendarScheduledAt?: string | null;
   pendingNotificationId?: string | null;

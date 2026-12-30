@@ -18,8 +18,13 @@ if (Platform.OS !== 'web') {
 export function useReconciliation(enabled = true) {
   useEffect(() => {
     if (!enabled) return;
+    let lastRunAt = 0;
 
     async function reconcileTimers() {
+      const now = Date.now();
+      if (now - lastRunAt < 15_000) return;
+      lastRunAt = now;
+
       try {
         let finalStatus = 'undetermined';
         if (Platform.OS !== 'web') {
@@ -52,5 +57,16 @@ export function useReconciliation(enabled = true) {
     }
 
     reconcileTimers();
+
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'visible') {
+          reconcileTimers();
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    return undefined;
   }, [enabled]);
 }

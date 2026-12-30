@@ -19,15 +19,24 @@ export function formatHourDecimal(hourDecimal: number): string {
   return formatClockTime(date);
 }
 
-export function formatBatchStatusLabel(status: string, needsHanging = false): string {
-  if (status === 'WASHING' && needsHanging) return 'Por colgar';
+export function formatBatchStatusLabel(
+  status: string,
+  needsHanging = false,
+  location?: string
+): string {
+  if (status === 'WASHING') {
+    if (location === 'TRANSPORT_BOX_WET') return 'En caja húmeda';
+    if (needsHanging) return 'Por colgar';
+    return 'Lavando';
+  }
+  if (status === 'DRYING' && location === 'TRANSPORT_BOX_DRY') {
+    return 'Por subir';
+  }
   switch (status) {
     case 'BACKLOG':
       return 'En espera';
     case 'SOAKING':
       return 'En remojo';
-    case 'WASHING':
-      return 'Lavando';
     case 'DRYING':
       return 'Secándose';
     case 'READY_TO_FOLD':
@@ -120,6 +129,10 @@ export function formatRitualStepLabel(step?: string): string {
       return 'Paso 2 · Preparar';
     case 'CLASSIFICATION':
       return 'Paso 3 · Clasificar';
+    case 'TRANSPORT_TO_WASHER':
+      return 'Paso 4 · Llevar a lavadora';
+    case 'LOAD_WASHER':
+      return 'Paso 5 · Cargar y encender';
     case 'SOAKING':
       return 'Remojo nocturno';
     case 'WASHING':
@@ -137,12 +150,18 @@ export function formatRitualStepLabel(step?: string): string {
   }
 }
 
-export function formatBatchRailLabel(status: string, soakingLocation?: string): string {
+export function formatBatchRailLabel(
+  status: string,
+  soakingLocation?: string,
+  location?: string
+): string {
+  if (status === 'WASHING' && location === 'TRANSPORT_BOX_WET') return 'En caja húmeda';
+  if (status === 'DRYING' && location === 'TRANSPORT_BOX_DRY') return 'En caja seca';
   switch (status) {
     case 'WASHING':
       return 'En lavadora';
     case 'SOAKING':
-      return soakingLocation === 'BUCKET' ? 'En cubeta' : 'En lavadora';
+      return soakingLocation === 'BUCKET' || location === 'BUCKET' ? 'En cubeta' : 'En lavadora';
     case 'DRYING':
       return 'En tendedero';
     case 'READY_TO_FOLD':

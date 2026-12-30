@@ -18,8 +18,10 @@ import {
   DoneStep,
   DryingStep,
   HangingStep,
+  LoadWasherStep,
   SoakingStep,
   TimeCheckStep,
+  TransportToWasherStep,
   WashingStep,
 } from '../../src/features/ritual/RitualStepViews';
 import type {
@@ -139,7 +141,12 @@ export default function BatchFlowScreen() {
         const pastExpected =
           typeof meta.expectedMachineFinishAt === 'number' &&
           Date.now() >= meta.expectedMachineFinishAt;
-        if (meta.needsHangingAlert || typeof meta.machineFinishedAt === 'number' || pastExpected) {
+        if (
+          meta.location === 'TRANSPORT_BOX_WET' ||
+          meta.needsHangingAlert ||
+          typeof meta.machineFinishedAt === 'number' ||
+          pastExpected
+        ) {
           setFlowStep('HANGING');
         } else {
           setFlowStep('WASHING');
@@ -156,7 +163,9 @@ export default function BatchFlowScreen() {
         if (
           resumableStep === 'TIME_CHECK' ||
           resumableStep === 'ANCHOR' ||
-          resumableStep === 'CLASSIFICATION'
+          resumableStep === 'CLASSIFICATION' ||
+          resumableStep === 'TRANSPORT_TO_WASHER' ||
+          resumableStep === 'LOAD_WASHER'
         ) {
           setFlowStep(resumableStep);
         } else {
@@ -303,6 +312,70 @@ export default function BatchFlowScreen() {
     if (ok) router.replace('/');
   };
 
+  const handleSelectCategory = async (opts: {
+    categoryId?: string;
+    categoryName: string;
+    durationMins: number;
+    safeDefault?: boolean;
+  }) => {
+    const ok = await patchMetadata({
+      categoryId: opts.categoryId,
+      categoryName: formatCategoryPlainName(opts.categoryName),
+      plannedDurationMins: opts.durationMins,
+      safeDefault: opts.safeDefault ?? false,
+      location: 'ROOM_DIRTY',
+      lastStep: 'TRANSPORT_TO_WASHER',
+    });
+    if (ok) setFlowStep('TRANSPORT_TO_WASHER');
+  };
+
+  const handleExtendWash = async (extraMins: number) => {
+    const currentMeta = (batch?.metadata ?? {}) as WashyBatchMetadata;
+    const baseMs =
+      typeof currentMeta.expectedMachineFinishAt === 'number' &&
+      currentMeta.expectedMachineFinishAt > Date.now()
+        ? currentMeta.expectedMachineFinishAt
+        : Date.now();
+    const nextFinishAt = baseMs + extraMins * MS_PER_MIN;
+    const pushId = await scheduleNativeAlert(
+      'Lavadora terminada',
+      'Tu ropa está lista para colgar. Sácala del tambor para evitar olor a humedad.',
+      Math.max(60, Math.round((nextFinishAt - Date.now()) / 1000))
+    );
+    const ok = await patchMetadata({
+      pendingNotificationId: pushId,
+      expectedMachineFinishAt: nextFinishAt,
+      machineFinishedAt: undefined,
+      needsHangingAlert: false,
+      naggingNotificationsSent: 0,
+      location: 'WASHER',
+      lastStep: 'WASHING',
+    });
+    if (ok) setFlowStep('WASHING');
+  };
+
+  const handleMoveToWetBox = async () => {
+    const nowMs = Date.now();
+    const ok = await patchMetadata({
+      location: 'TRANSPORT_BOX_WET',
+      removedFromWasherAt: nowMs,
+      needsHangingAlert: true,
+      cameFromTransportBox: true,
+      lastStep: 'HANGING',
+    });
+    if (ok) setFlowStep('HANGING');
+  };
+
+  const handleUnloadToDryBox = async () => {
+    const ok = await patchMetadata({
+      location: 'TRANSPORT_BOX_DRY',
+      unloadedFromLineAt: Date.now(),
+      cameFromTransportBox: true,
+      lastStep: 'DRYING',
+    });
+    if (ok) setFlowStep('DRYING');
+  };
+
   const startWashCycle = async (opts: {
     categoryId?: string;
     categoryName: string;
@@ -335,17 +408,20 @@ export default function BatchFlowScreen() {
           pendingNotificationId: pushId,
           categoryId: opts.categoryId,
           categoryName: formatCategoryPlainName(opts.categoryName),
+          plannedDurationMins: opts.durationMins,
           safeDefault: opts.safeDefault ?? false,
+          location: 'WASHER',
           washStartedAt: nowMs,
           expectedMachineFinishAt: nowMs + opts.durationMins * MS_PER_MIN,
           machineFinishedAt: undefined,
+          removedFromWasherAt: undefined,
           needsHangingAlert: false,
           naggingNotificationsSent: 0,
           lastStep: 'WASHING',
           ...(initiationDelayMins !== undefined ? { initiationDelayMins } : {}),
         },
         'STATE_CHANGE',
-        { categoryId: opts.categoryId, unsetMetadataKeys: ['machineFinishedAt'] }
+        { categoryId: opts.categoryId, unsetMetadataKeys: ['machineFinishedAt', 'removedFromWasherAt'] }
       );
       if (ok) setFlowStep('WASHING');
     } catch (e) {
@@ -408,15 +484,17 @@ export default function BatchFlowScreen() {
         'DRYING',
         {
           pendingNotificationId: pushId,
+          location: 'CLOTHESLINE',
           dryingStartedAt: Date.now(),
           estimatedDryingMins: dryingHours * 60,
           humanFrictionHangingMins: hangingReactionMins,
           needsHangingAlert: false,
           machineFinishedAt: undefined,
+          removedFromWasherAt: undefined,
           lastStep: 'DRYING',
         },
         'STATE_CHANGE',
-        { unsetMetadataKeys: ['machineFinishedAt'] }
+        { unsetMetadataKeys: ['machineFinishedAt', 'removedFromWasherAt'] }
       );
       if (ok) setFlowStep('DRYING');
     } catch (e) {
@@ -451,6 +529,7 @@ export default function BatchFlowScreen() {
     }
 
     const ok = await updateBatch('READY_TO_FOLD', {
+      location: 'ROOM_BUFFER',
       realDryingMinutes,
       isAnomalyFiltered,
       dryingFinishedAt: Date.now(),
@@ -471,7 +550,11 @@ export default function BatchFlowScreen() {
       typeof foldingStartedAt === 'number'
         ? Math.max(0, Math.round((Date.now() - foldingStartedAt) / MS_PER_MIN))
         : 0;
-    const ok = await updateBatch('DONE', { humanFrictionFoldingMins, lastStep: 'DONE' });
+    const ok = await updateBatch('DONE', {
+      location: currentMeta.closureGoal === 'ELITE' ? 'CLOSET' : 'ROOM_BUFFER',
+      humanFrictionFoldingMins,
+      lastStep: 'DONE',
+    });
     if (ok) {
       setCanStartAnother(true);
       setFlowStep('DONE');
@@ -482,6 +565,7 @@ export default function BatchFlowScreen() {
     const expectedSoakFinishAt = Date.now() + 8 * 60 * MS_PER_MIN;
     const ok = await updateBatch('SOAKING', {
       soakingLocation,
+      location: soakingLocation,
       expectedSoakFinishAt,
       lastStep: 'SOAKING',
     });
@@ -578,7 +662,7 @@ export default function BatchFlowScreen() {
                 <Text style={[typography.label, { color: colors.ink }]}>{contextTitle}</Text>
               </View>
               <StatusPill
-                label={formatBatchRailLabel(batch.status, meta.soakingLocation)}
+                label={formatBatchRailLabel(batch.status, meta.soakingLocation, meta.location)}
                 tone={meta.needsHangingAlert ? 'alert' : 'neutral'}
               />
             </View>
@@ -633,14 +717,14 @@ export default function BatchFlowScreen() {
           saving={saving}
           semaphoreColor={semaphoreColor}
           onSelectCategory={(cat) =>
-            startWashCycle({
+            handleSelectCategory({
               categoryId: cat.id,
               categoryName: cat.name,
               durationMins: cat.durationMins,
             })
           }
           onUseSafeDefault={() =>
-            startWashCycle({
+            handleSelectCategory({
               categoryName: 'Opción segura (Delicado)',
               durationMins: 20,
               safeDefault: true,
@@ -651,12 +735,45 @@ export default function BatchFlowScreen() {
         />
       ) : null}
 
+      {flowStep === 'TRANSPORT_TO_WASHER' ? (
+        <TransportToWasherStep
+          categoryLabel={
+            meta.categoryName ? formatCategoryPlainName(meta.categoryName) : undefined
+          }
+          saving={saving}
+          onArrived={() => handleStepChange('LOAD_WASHER')}
+          onGoToSoaking={() => handleStepChange('SOAKING')}
+          onDefer={handleDefer}
+          onBack={() => handleStepChange('CLASSIFICATION')}
+        />
+      ) : null}
+
+      {flowStep === 'LOAD_WASHER' ? (
+        <LoadWasherStep
+          categoryLabel={
+            meta.categoryName ? formatCategoryPlainName(meta.categoryName) : undefined
+          }
+          plannedDurationMins={meta.plannedDurationMins ?? 30}
+          safeDefault={meta.safeDefault}
+          saving={saving}
+          onStartWashing={(durationMins) =>
+            startWashCycle({
+              categoryId: meta.categoryId,
+              categoryName: meta.categoryName ?? 'Ropa suave',
+              durationMins,
+              safeDefault: meta.safeDefault,
+            })
+          }
+          onBack={() => handleStepChange('TRANSPORT_TO_WASHER')}
+        />
+      ) : null}
+
       {flowStep === 'SOAKING' ? (
         <SoakingStep
           initialLocation={meta.soakingLocation ?? 'WASHER'}
           saving={saving}
           onSaveSoak={handleSaveSoak}
-          onStartWashing={() => setFlowStep('CLASSIFICATION')}
+          onStartWashing={() => setFlowStep('LOAD_WASHER')}
           onBackDashboard={() => router.replace('/')}
         />
       ) : null}
@@ -671,15 +788,23 @@ export default function BatchFlowScreen() {
           expectedFinishAt={meta.expectedMachineFinishAt}
           saving={saving}
           onMarkFinished={handleMarkWashFinished}
+          onExtendWash={handleExtendWash}
           onBackDashboard={() => router.replace('/')}
         />
       ) : null}
 
       {flowStep === 'HANGING' ? (
         <HangingStep
-          finishedAtMs={meta.machineFinishedAt ?? meta.expectedMachineFinishAt}
+          finishedAtMs={
+            meta.location === 'TRANSPORT_BOX_WET'
+              ? (meta.removedFromWasherAt ?? meta.machineFinishedAt ?? meta.expectedMachineFinishAt)
+              : (meta.machineFinishedAt ?? meta.expectedMachineFinishAt)
+          }
+          inWetBox={meta.location === 'TRANSPORT_BOX_WET'}
           saving={saving}
           onConfirmHung={handleConfirmHung}
+          onMoveToWetBox={handleMoveToWetBox}
+          onExtendWash={handleExtendWash}
           onSosRinse={handleSosRinse}
           onDeferHanging={handleDeferHanging}
         />
@@ -693,8 +818,10 @@ export default function BatchFlowScreen() {
               : undefined
           }
           estimatedFinishAt={estimatedDryingFinishAt}
+          inDryBox={meta.location === 'TRANSPORT_BOX_DRY'}
           saving={saving}
           onConfirmUnloaded={handleConfirmUnloaded}
+          onUnloadToDryBox={handleUnloadToDryBox}
           onDelayRain={handleDelayRain}
           onBackDashboard={() => router.replace('/')}
         />
@@ -705,6 +832,7 @@ export default function BatchFlowScreen() {
           energyLevel={meta.energyLevel}
           selectedGoal={closureGoal}
           showChairPrompt={showChairPrompt}
+          cameFromTransportBox={meta.cameFromTransportBox}
           saving={saving}
           onSelectGoal={handleSelectClosureGoal}
           onChangeGoal={() => setClosureGoal(null)}

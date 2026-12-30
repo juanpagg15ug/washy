@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState, createElement } from 'react';
 import { ActivityIndicator, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import {
   BookOpen,
+  Box,
   Calendar as CalendarIcon,
   ChevronDown,
   ChevronUp,
@@ -13,6 +14,7 @@ import {
 import { useFocusEffect, useRouter } from 'expo-router';
 import {
   countActiveWip,
+  isClotheslineOccupied,
   isWasherOccupied,
   type ReconcilableBatchMetadata,
 } from 'washy-core/src/rules/reconciliation';
@@ -23,6 +25,7 @@ import {
 } from 'washy-core/src/rules/calendarConflict';
 import { checkSemaphore } from 'washy-core/src/rules/semaphore';
 import {
+  ActiveWipCard,
   ApplianceSlotRail,
   IconButton,
   InlineNotice,
@@ -232,20 +235,28 @@ export default function DashboardScreen() {
     }
   };
 
-  // Resolver los 2 espacios físicos reales (Lavadora y Tendedero)
-  const washerBatch = activeBatches.find((b: any) => {
-    const meta = (b.metadata ?? {}) as WashyBatchMetadata;
-    if (b.status === 'WASHING') return true;
-    if (b.status === 'SOAKING' && meta.soakingLocation !== 'BUCKET') return true;
-    return false;
-  });
+  // Resolver los 2 espacios físicos reales (Lavadora y Tendedero) sin mentir sobre cajas, cubetas ni cuarto
+  const washerBatch = activeBatches.find((b: any) =>
+    isWasherOccupied([
+      {
+        status: b.status,
+        metadata: (b.metadata ?? null) as ReconcilableBatchMetadata | null,
+      },
+    ])
+  );
 
-  const lineBatch = activeBatches.find((b: any) => {
-    const meta = (b.metadata ?? {}) as WashyBatchMetadata;
-    if (b.status === 'DRYING' || b.status === 'READY_TO_FOLD') return true;
-    if (b.status === 'SOAKING' && meta.soakingLocation === 'BUCKET') return true;
-    return false;
-  });
+  const lineBatch = activeBatches.find((b: any) =>
+    isClotheslineOccupied([
+      {
+        status: b.status,
+        metadata: (b.metadata ?? null) as ReconcilableBatchMetadata | null,
+      },
+    ])
+  );
+
+  const transitOrBufferBatches = activeBatches.filter(
+    (b: any) => b.id !== washerBatch?.id && b.id !== lineBatch?.id
+  );
 
   const washerMeta = (washerBatch?.metadata ?? {}) as WashyBatchMetadata;
   const washerNeedsHanging =
@@ -442,6 +453,46 @@ export default function DashboardScreen() {
             maxSlots={2}
           />
 
+          {transitOrBufferBatches.map((b: any) => {
+            const meta = (b.metadata ?? {}) as WashyBatchMetadata;
+            const inWetBox = b.status === 'WASHING' && meta.location === 'TRANSPORT_BOX_WET';
+            const inDryBox = b.status === 'DRYING' && meta.location === 'TRANSPORT_BOX_DRY';
+            const inBucket = b.status === 'SOAKING' && (meta.soakingLocation === 'BUCKET' || meta.location === 'BUCKET');
+            const bayLabel = inWetBox
+              ? 'Caja húmeda'
+              : inDryBox
+                ? 'Caja seca'
+                : inBucket
+                  ? 'Cubeta'
+                  : 'En el cuarto';
+            const clockLabel = inWetBox
+              ? 'Pendiente de colgar'
+              : inDryBox
+                ? 'Lista para subir'
+                : inBucket
+                  ? 'En remojo'
+                  : 'Lista para doblar';
+            return (
+              <ActiveWipCard
+                key={b.id}
+                occupied
+                bayLabel={bayLabel}
+                statusLabel={formatBatchStatusLabel(b.status, inWetBox, meta.location)}
+                tone={inWetBox ? 'alert' : 'caution'}
+                categoryLabel={`${getBatchCode(b)} · ${resolveBatchTitle(b)}`}
+                clockLabel={clockLabel}
+                icon={
+                  <Box
+                    size={iconTokens.md}
+                    color={inWetBox ? colors.statusAlertInk : colors.statusCautionInk}
+                    strokeWidth={iconTokens.strokeWidth}
+                  />
+                }
+                onPress={() => router.push(`/batch/${b.id}`)}
+              />
+            );
+          })}
+
           <View style={styles.actions}>
             {/* Von Restorff: máximo 1 CTA primary relleno */}
             {washerNeedsHanging && washerBatch ? (
@@ -459,7 +510,7 @@ export default function DashboardScreen() {
             ) : (
               <InlineNotice
                 tone="info"
-                message="Tus espacios están en uso ahora. Toca Lavadora o Tendedero arriba para avanzar."
+                message="Ya tienes 2 tandas en curso. Toca una tarjeta arriba para avanzar antes de iniciar otra."
               />
             )}
 

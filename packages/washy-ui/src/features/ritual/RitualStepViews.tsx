@@ -5,7 +5,9 @@ import {
   BatteryFull,
   BatteryLow,
   BatteryMedium,
+  Box,
   CheckCircle2,
+  Clock,
   Cloud,
   CloudRain,
   Coffee,
@@ -13,11 +15,14 @@ import {
   Headphones,
   HelpCircle,
   Inbox,
+  Minus,
   Package,
+  Plus,
   RefreshCw,
   Shield,
   ShieldCheck,
   Shirt,
+  Truck,
   Wind,
   Zap,
 } from 'lucide-react';
@@ -76,7 +81,7 @@ export function TimeCheckStep({
   const { colors } = useTheme();
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={1} totalSteps={6} stepLabel="Energía de hoy" />
+      <PipelineStepper currentStep={1} totalSteps={8} stepLabel="Energía de hoy" />
 
       <View style={styles.headingBlock}>
         <Text style={[typography.display, { color: colors.ink }]}>
@@ -135,7 +140,7 @@ export function AnchorStep({
   const { colors } = useTheme();
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={2} totalSteps={6} stepLabel="Preparar el ambiente" />
+      <PipelineStepper currentStep={2} totalSteps={8} stepLabel="Preparar el ambiente" />
 
       <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
         <View style={styles.iconPair}>
@@ -190,7 +195,7 @@ export function ClassificationStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={3} totalSteps={6} stepLabel="Clasificar carga" />
+      <PipelineStepper currentStep={3} totalSteps={8} stepLabel="Clasificar carga" />
 
       <View style={styles.headingBlock}>
         <Text style={[typography.display, { color: colors.ink }]}>
@@ -276,6 +281,153 @@ export function ClassificationStep({
 }
 
 /* ===========================
+ * Paso 4 · Transporte a lavadora (TRANSPORT_TO_WASHER)
+ * =========================== */
+export function TransportToWasherStep({
+  categoryLabel,
+  saving,
+  onArrived,
+  onGoToSoaking,
+  onDefer,
+  onBack,
+}: {
+  categoryLabel?: string;
+  saving: boolean;
+  onArrived: () => void;
+  onGoToSoaking: () => void;
+  onDefer: () => void;
+  onBack: () => void;
+}) {
+  const { colors } = useTheme();
+  return (
+    <View style={styles.section}>
+      <PipelineStepper currentStep={4} totalSteps={8} stepLabel="Llevar a lavadora" />
+
+      <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
+        <View style={[styles.iconBadge, { backgroundColor: colors.surfaceElevated, borderColor: colors.borderSubtle }]}>
+          <Truck size={iconTokens.lg} color={colors.accent} strokeWidth={iconTokens.strokeWidth} />
+        </View>
+        {categoryLabel ? <StatusPill label={categoryLabel} tone="neutral" /> : null}
+        <Text style={[typography.display, { color: colors.ink }]}>
+          Lleva la ropa a la lavadora
+        </Text>
+        <Text style={[typography.body, { color: colors.muted }]}>
+          Pon la carga en tu caja de transporte y llévala hasta la zona de lavado. Todavía no empezamos a contar el tiempo.
+        </Text>
+      </View>
+
+      <View style={styles.group}>
+        <PhysicalButton
+          label="Ya estoy frente a la lavadora"
+          variant="primary"
+          loading={saving}
+          onPress={onArrived}
+        />
+        <PhysicalButton
+          label="Prefiero dejarla en remojo nocturno"
+          variant="secondary"
+          size="compact"
+          loading={saving}
+          onPress={onGoToSoaking}
+        />
+        <PhysicalButton
+          label="Guardar para después (volver al inicio)"
+          variant="ghost"
+          loading={saving}
+          onPress={onDefer}
+        />
+        <PhysicalButton label="Cambiar categoría" variant="ghost" onPress={onBack} />
+      </View>
+    </View>
+  );
+}
+
+/* ===========================
+ * Paso 5 · Cargar y encender (LOAD_WASHER)
+ * =========================== */
+export function LoadWasherStep({
+  categoryLabel,
+  plannedDurationMins,
+  safeDefault,
+  saving,
+  onStartWashing,
+  onBack,
+}: {
+  categoryLabel?: string;
+  plannedDurationMins: number;
+  safeDefault?: boolean;
+  saving: boolean;
+  onStartWashing: (durationMins: number) => void;
+  onBack: () => void;
+}) {
+  const { colors } = useTheme();
+  const [durationMins, setDurationMins] = useState<number>(Math.max(10, plannedDurationMins || 30));
+  const previewFinish = formatClockTime(Date.now() + durationMins * 60 * 1000);
+
+  return (
+    <View style={styles.section}>
+      <PipelineStepper currentStep={5} totalSteps={8} stepLabel="Cargar y encender" />
+
+      <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
+        <View style={[styles.iconBadge, { backgroundColor: colors.surfaceElevated, borderColor: colors.borderSubtle }]}>
+          <Clock size={iconTokens.lg} color={colors.accent} strokeWidth={iconTokens.strokeWidth} />
+        </View>
+        {categoryLabel ? (
+          <StatusPill
+            label={safeDefault ? `${categoryLabel} · Agua fría` : categoryLabel}
+            tone="neutral"
+          />
+        ) : null}
+        <Text style={[typography.display, { color: colors.ink }]}>
+          Carga la lavadora y enciéndela
+        </Text>
+        <Text style={[typography.body, { color: colors.muted }]}>
+          Usa máximo 2 cucharadas de detergente y sin suavizante. El reloj empieza solo cuando pulses iniciar.
+        </Text>
+
+        <View style={styles.durationBlock}>
+          <Text style={[typography.label, { color: colors.ink }]}>
+            Duración del ciclo real
+          </Text>
+          <View style={styles.durationControls}>
+            <PhysicalButton
+              label="-10 min"
+              variant="secondary"
+              size="compact"
+              icon={<Minus size={iconTokens.sm} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
+              onPress={() => setDurationMins((prev) => Math.max(10, prev - 10))}
+            />
+            <Text style={[typography.title, styles.tabular, styles.durationValue, { color: colors.ink }]}>
+              {durationMins} min
+            </Text>
+            <PhysicalButton
+              label="+10 min"
+              variant="secondary"
+              size="compact"
+              icon={<Plus size={iconTokens.sm} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
+              onPress={() => setDurationMins((prev) => Math.min(180, prev + 10))}
+            />
+          </View>
+          <Text style={[typography.meta, styles.tabular, { color: colors.accent }]}>
+            Si la enciendes ahora, termina aprox. a las {previewFinish}
+          </Text>
+        </View>
+      </View>
+
+      <View style={styles.group}>
+        <PhysicalButton
+          label="Ya encendí la lavadora"
+          variant="primary"
+          loading={saving}
+          onPress={() => onStartWashing(durationMins)}
+        />
+        <PhysicalButton label="Volver" variant="ghost" onPress={onBack} />
+      </View>
+    </View>
+  );
+}
+
+/* ===========================
  * Paso 3B · Remojo (SOAKING)
  * =========================== */
 export function SoakingStep({
@@ -296,7 +448,7 @@ export function SoakingStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={3} totalSteps={6} stepLabel="Remojo nocturno" />
+      <PipelineStepper currentStep={4} totalSteps={8} stepLabel="Remojo nocturno" />
 
       <View style={styles.headingBlock}>
         <Text style={[typography.display, { color: colors.ink }]}>
@@ -356,19 +508,21 @@ export function SoakingStep({
 }
 
 /* ===========================
- * Paso 4 · Lavando (WASHING)
+ * Paso 6 · Lavando (WASHING)
  * =========================== */
 export function WashingStep({
   categoryLabel,
   expectedFinishAt,
   saving,
   onMarkFinished,
+  onExtendWash,
   onBackDashboard,
 }: {
   categoryLabel?: string;
   expectedFinishAt?: number;
   saving: boolean;
   onMarkFinished: () => void;
+  onExtendWash: (extraMins: number) => void;
   onBackDashboard: () => void;
 }) {
   const { colors } = useTheme();
@@ -376,7 +530,7 @@ export function WashingStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={4} totalSteps={6} stepLabel="Lavadora en marcha" />
+      <PipelineStepper currentStep={6} totalSteps={8} stepLabel="Lavadora en marcha" />
 
       <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
         <View style={[styles.iconBadge, { backgroundColor: colors.statusViableBg, borderColor: colors.statusViableBorder }]}>
@@ -390,7 +544,7 @@ export function WashingStep({
           {finishClock ? `Termina aprox. a las ${finishClock}` : 'Ciclo en progreso'}
         </Text>
         <Text style={[typography.body, { color: colors.muted }]}>
-          Regla de oro: solo 2 cucharadas de detergente y sin suavizante para proteger tus fibras.
+          Si el ciclo real tarda más de lo esperado, puedes sumar minutos sin marcarla como terminada.
         </Text>
       </View>
 
@@ -401,6 +555,26 @@ export function WashingStep({
           loading={saving}
           onPress={onMarkFinished}
         />
+        <View style={styles.extendRow}>
+          <View style={styles.flexButton}>
+            <PhysicalButton
+              label="Sigue lavando · +15 min"
+              variant="secondary"
+              size="compact"
+              loading={saving}
+              onPress={() => onExtendWash(15)}
+            />
+          </View>
+          <View style={styles.flexButton}>
+            <PhysicalButton
+              label="+30 min"
+              variant="secondary"
+              size="compact"
+              loading={saving}
+              onPress={() => onExtendWash(30)}
+            />
+          </View>
+        </View>
         <PhysicalButton
           label="Volver al inicio (sigue lavando)"
           variant="ghost"
@@ -412,37 +586,51 @@ export function WashingStep({
 }
 
 /* ===========================
- * Paso 4B · Por colgar (HANGING)
+ * Paso 7 · Sacar y colgar (HANGING)
  * =========================== */
 export function HangingStep({
   finishedAtMs,
+  inWetBox,
   saving,
   onConfirmHung,
+  onMoveToWetBox,
+  onExtendWash,
   onSosRinse,
   onDeferHanging,
 }: {
   finishedAtMs?: number;
+  inWetBox?: boolean;
   saving: boolean;
   onConfirmHung: () => void;
+  onMoveToWetBox: () => void;
+  onExtendWash: (extraMins: number) => void;
   onSosRinse: () => void;
   onDeferHanging: () => void;
 }) {
   const { colors } = useTheme();
   const elapsedMs = finishedAtMs ? Math.max(0, Date.now() - finishedAtMs) : 0;
-  const needsSosRinse = elapsedMs >= 3 * 60 * 60 * 1000;
+  const needsSosRinse = !inWetBox && elapsedMs >= 3 * 60 * 60 * 1000;
   const finishedClock = finishedAtMs ? formatClockTime(finishedAtMs) : null;
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={5} totalSteps={6} stepLabel="Colgar la ropa" />
+      <PipelineStepper currentStep={7} totalSteps={8} stepLabel="Sacar y colgar" />
 
       <InlineNotice
         tone={needsSosRinse ? 'error' : 'warning'}
-        title={needsSosRinse ? 'Ropa húmeda por varias horas' : 'Ropa lista dentro del tambor'}
+        title={
+          inWetBox
+            ? 'Ropa húmeda en la caja de transporte'
+            : needsSosRinse
+              ? 'Ropa húmeda por varias horas'
+              : 'Ropa lista según la hora estimada'
+        }
         message={
-          finishedClock
-            ? `Terminó a las ${finishedClock}. Tu ropa sigue húmeda adentro; colgarla pronto evita olor a humedad.`
-            : 'Tu ropa está húmeda dentro del tambor. Colgarla ahora libera la lavadora.'
+          inWetBox
+            ? 'La lavadora ya está libre. Cuelga la ropa pronto para evitar olor a humedad en la caja.'
+            : finishedClock
+              ? `Estaba estimada para las ${finishedClock}. Si la lavadora sigue trabajando, suma minutos abajo.`
+              : 'Si terminó, sácala del tambor. Si todavía está lavando, suma minutos abajo.'
         }
       />
 
@@ -471,6 +659,37 @@ export function HangingStep({
           loading={saving}
           onPress={onConfirmHung}
         />
+        {!inWetBox ? (
+          <>
+            <PhysicalButton
+              label="La saqué a la caja (lavadora libre)"
+              variant="secondary"
+              loading={saving}
+              icon={<Box size={iconTokens.md} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
+              onPress={onMoveToWetBox}
+            />
+            <View style={styles.extendRow}>
+              <View style={styles.flexButton}>
+                <PhysicalButton
+                  label="Sigue lavando · +15 min"
+                  variant="secondary"
+                  size="compact"
+                  loading={saving}
+                  onPress={() => onExtendWash(15)}
+                />
+              </View>
+              <View style={styles.flexButton}>
+                <PhysicalButton
+                  label="+30 min"
+                  variant="secondary"
+                  size="compact"
+                  loading={saving}
+                  onPress={() => onExtendWash(30)}
+                />
+              </View>
+            </View>
+          </>
+        ) : null}
         {needsSosRinse ? (
           <PhysicalButton
             label="Rescate: hacer enjuague rápido (15 min)"
@@ -481,7 +700,7 @@ export function HangingStep({
           />
         ) : null}
         <PhysicalButton
-          label="Aún no puedo colgar (volver al inicio)"
+          label={inWetBox ? 'Seguiré en un momento (volver al inicio)' : 'Aún no puedo colgar (volver al inicio)'}
           variant="ghost"
           onPress={onDeferHanging}
         />
@@ -491,20 +710,24 @@ export function HangingStep({
 }
 
 /* ===========================
- * Paso 5 · Secando (DRYING)
+ * Paso 8 · Secando y transporte (DRYING)
  * =========================== */
 export function DryingStep({
   categoryLabel,
   estimatedFinishAt,
+  inDryBox,
   saving,
   onConfirmUnloaded,
+  onUnloadToDryBox,
   onDelayRain,
   onBackDashboard,
 }: {
   categoryLabel?: string;
   estimatedFinishAt?: number;
+  inDryBox?: boolean;
   saving: boolean;
   onConfirmUnloaded: () => void;
+  onUnloadToDryBox: () => void;
   onDelayRain: () => void;
   onBackDashboard: () => void;
 }) {
@@ -513,41 +736,62 @@ export function DryingStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={6} totalSteps={6} stepLabel="Secándose" />
+      <PipelineStepper currentStep={8} totalSteps={8} stepLabel={inDryBox ? 'Subir al cuarto' : 'Secándose'} />
 
       <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
         <View style={[styles.iconBadge, { backgroundColor: colors.surfaceElevated, borderColor: colors.borderSubtle }]}>
-          <Wind size={iconTokens.lg} color={colors.accent} strokeWidth={iconTokens.strokeWidth} />
+          {inDryBox ? (
+            <Box size={iconTokens.lg} color={colors.accent} strokeWidth={iconTokens.strokeWidth} />
+          ) : (
+            <Wind size={iconTokens.lg} color={colors.accent} strokeWidth={iconTokens.strokeWidth} />
+          )}
         </View>
         {categoryLabel ? <StatusPill label={categoryLabel} tone="neutral" /> : null}
         <Text style={[typography.display, { color: colors.ink }]}>
-          Secándose al aire
+          {inDryBox ? 'Ropa en caja de transporte' : 'Secándose al aire'}
         </Text>
         <Text style={[typography.title, styles.tabular, { color: colors.accent }]}>
-          {finishClock ? `Lista aprox. a las ${finishClock}` : 'Secado en curso'}
+          {inDryBox
+            ? 'El tendedero ya está libre'
+            : finishClock
+              ? `Lista aprox. a las ${finishClock}`
+              : 'Secado en curso'}
         </Text>
         <Text style={[typography.body, { color: colors.muted }]}>
-          La lavadora ya está libre. Cuando esté seca, descuelga toda la tanda de una vez para liberar la cuerda.
+          {inDryBox
+            ? 'Cuando puedas, sube la caja al cuarto para poder doblarla y liberar la caja.'
+            : 'La lavadora ya está libre. Cuando esté seca, descuelga toda la tanda de una vez para liberar la cuerda.'}
         </Text>
       </View>
 
       <View style={styles.group}>
         <PhysicalButton
-          label="Ya descolgué y subí al cuarto"
+          label={inDryBox ? 'Ya subí la caja al cuarto' : 'Ya descolgué y subí al cuarto'}
           variant="primary"
           loading={saving}
           onPress={onConfirmUnloaded}
         />
+        {!inDryBox ? (
+          <>
+            <PhysicalButton
+              label="Descolgué en la caja (aún abajo)"
+              variant="secondary"
+              loading={saving}
+              icon={<Box size={iconTokens.md} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
+              onPress={onUnloadToDryBox}
+            />
+            <PhysicalButton
+              label="Se nubló · agregar 2 horas"
+              variant="secondary"
+              size="compact"
+              loading={saving}
+              icon={<CloudRain size={iconTokens.md} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
+              onPress={onDelayRain}
+            />
+          </>
+        ) : null}
         <PhysicalButton
-          label="Se nubló · agregar 2 horas"
-          variant="secondary"
-          size="compact"
-          loading={saving}
-          icon={<CloudRain size={iconTokens.md} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
-          onPress={onDelayRain}
-        />
-        <PhysicalButton
-          label="Volver al inicio (seguir secando)"
+          label={inDryBox ? 'Subir después (volver al inicio)' : 'Volver al inicio (seguir secando)'}
           variant="ghost"
           onPress={onBackDashboard}
         />
@@ -563,6 +807,7 @@ export function ClosureStep({
   energyLevel,
   selectedGoal,
   showChairPrompt,
+  cameFromTransportBox,
   saving,
   onSelectGoal,
   onChangeGoal,
@@ -572,6 +817,7 @@ export function ClosureStep({
   energyLevel?: EnergyLevel;
   selectedGoal: ClosureGoal | null;
   showChairPrompt: boolean;
+  cameFromTransportBox?: boolean;
   saving: boolean;
   onSelectGoal: (goal: ClosureGoal) => void;
   onChangeGoal: () => void;
@@ -584,7 +830,7 @@ export function ClosureStep({
   if (!selectedGoal) {
     return (
       <View style={styles.section}>
-        <PipelineStepper currentStep={6} totalSteps={6} stepLabel="Cierre sin culpa" />
+        <PipelineStepper currentStep={8} totalSteps={8} stepLabel="Cierre sin culpa" />
 
         <View style={styles.headingBlock}>
           <Text style={[typography.display, { color: colors.ink }]}>
@@ -600,6 +846,14 @@ export function ClosureStep({
             tone="info"
             title="Aviso de espacio"
             message="Si aún quedan prendas de la tanda anterior en la silla, cuélgalas rápido o úsalas hoy antes de colocar esta tanda."
+          />
+        ) : null}
+
+        {cameFromTransportBox ? (
+          <InlineNotice
+            tone="info"
+            title="Caja de transporte en uso"
+            message="Al vaciarla y doblar, devuelve la caja vacía a su lugar para la siguiente tanda."
           />
         ) : null}
 
@@ -655,7 +909,7 @@ export function ClosureStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={6} totalSteps={6} stepLabel="Ejecutar cierre" />
+      <PipelineStepper currentStep={8} totalSteps={8} stepLabel="Ejecutar cierre" />
 
       <View style={styles.headingBlock}>
         <Text style={[typography.display, { color: colors.ink }]}>{goalTitle}</Text>
@@ -766,5 +1020,26 @@ const styles = StyleSheet.create({
   },
   tabular: {
     fontVariant: ['tabular-nums'],
+  },
+  durationBlock: {
+    gap: spacing.sm,
+    paddingTop: spacing.xs,
+  },
+  durationControls: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  durationValue: {
+    textAlign: 'center',
+    minWidth: 80,
+  },
+  extendRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  flexButton: {
+    flex: 1,
   },
 });

@@ -126,21 +126,28 @@ self.addEventListener('notificationclick', (event) => {
         ? {
             status: 'DRYING',
             metadata: {
+              location: 'CLOTHESLINE',
               dryingStartedAt: Date.now(),
               estimatedDryingMins: 240,
               needsHangingAlert: false,
             },
-            unsetMetadataKeys: ['machineFinishedAt', 'expectedMachineFinishAt', 'lastReconciliationAlertAt'],
+            unsetMetadataKeys: [
+              'machineFinishedAt',
+              'expectedMachineFinishAt',
+              'removedFromWasherAt',
+              'lastReconciliationAlertAt',
+            ],
           }
         : {
             status: 'WASHING',
             metadata: {
+              location: 'WASHER',
               washStartedAt: Date.now(),
               expectedMachineFinishAt: Date.now() + 15 * 60 * 1000,
               needsHangingAlert: false,
               lastAction: 'RINSE_15',
             },
-            unsetMetadataKeys: ['machineFinishedAt', 'lastReconciliationAlertAt'],
+            unsetMetadataKeys: ['machineFinishedAt', 'removedFromWasherAt', 'lastReconciliationAlertAt'],
           };
 
     event.waitUntil(
