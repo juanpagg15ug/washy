@@ -27,13 +27,13 @@ tags:
 
 ## Sección A · En Proceso (`state: in_progress`)
 
-_Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + Google OAuth), `BL-QA-002`, **`BL-NUDGE-001`** (**Tus dispositivos** estilo Google Devices) y **`BL-CTX-001`** (**Google Calendar** crear/actualizar/borrar eventos, etiqueta `#` Sunsama, `calendarId`, `freeBusy`, limpieza *zombie* y aviso *quiet* en Inicio) ya están completados. Siguiente prioridad: **`BL-NUDGE-002`** (canal de respaldo Telegram/`ntfy`) o **`BL-PWA-001`** (`Open-Meteo` ampliado + caché offline)._
+_Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + Google OAuth), `BL-QA-002`, **`BL-NUDGE-001`** (**Tus dispositivos**), **`BL-CTX-001`** (**Google Calendar** completo con `#` Sunsama, `calendarId`, `freeBusy`, limpieza *zombie* y aviso *quiet* en Inicio) y **`BL-PWA-001`** (**Open-Meteo** ampliado + caché offline PWA) ya están completados. Siguiente prioridad: **`BL-NUDGE-002`** (canal de respaldo Telegram/`ntfy`) o **`BL-MCP-001`** (Sunny MCP `/api/mcp`)._
 
 ---
 
 ## Sección B · Backlog Planificado por Ventana (`state: pending | blocked`)
 
-### Ventana Enero 2027 (Canales de Respaldo y Física Climática)
+### Ventana Enero 2027 (Canales de Respaldo)
 
 #### `BL-NUDGE-002` — Canal de respaldo anti-olvido con botones interactivos (`Telegram Bot` / `ntfy`)
 - **Estado:** `PENDIENTE`
@@ -44,15 +44,6 @@ _Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + G
   - Adaptador ligero con `fetch()` nativo (cero SaaS externo) configurable desde Ajustes para **Telegram Bot API** (botones inline `[Ya colgué]`, `[Se nubló +2h]`, `[Enjuague 15m]`) o **`ntfy`** (prioridad `urgent` con acciones HTTP en Android para perfil `Firme` usando topic privado/token).
   - Nudges opcionales y apagables de **reenganche sin culpa** (ej. > X días sin lavar) y **ventana solar útil** cuando haya tandas `En espera` en `BACKLOG`.
   - Secretos (`TELEGRAM_BOT_TOKEN`, `NTFY_TOKEN`) únicamente en Railway, nunca en cliente.
-
-#### `BL-PWA-001` — Física de secado con `Open-Meteo` completo y caché offline PWA
-- **Estado:** `PENDIENTE`
-- **Ventana objetivo:** `2027-01-21 .. 2027-01-31`
-- **Dependencias:** `BL-NUDGE-001`
-- **Módulos:** `packages/washy-ui/src/shared/lib/weather.ts`, `packages/washy-ui/src/components/ui/molecules/SolarWindowBar.tsx`, `packages/washy-ui/public/sw.js`
-- **Criterios de aceptación:**
-  - Aprovechar gratis (sin API key) `wind_speed_10m`, `shortwave_radiation`, `uv_index`, `dew_point_2m` y `cloud_cover` de **Open-Meteo** para refinar `dryingHours` en `SolarWindowBar` con tests unitarios.
-  - Cachear el shell de `washy-ui/dist/` y las fuentes `.woff2` locales mediante `Workbox`/`Serwist` en el Service Worker para abrir al instante en zonas con señal débil.
 
 ### Ventana Febrero–Marzo 2027 (Integraciones Ecosistema y Portabilidad Nativa)
 

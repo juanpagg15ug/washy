@@ -1,10 +1,70 @@
-/* Washy Service Worker — Web Push (VAPID) */
-self.addEventListener('install', () => {
-  self.skipWaiting();
+/* Washy Service Worker — Web Push (VAPID) + caché offline ligero del shell */
+const SHELL_CACHE = 'washy-shell-v1';
+const SHELL_ASSETS = ['/', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches
+      .open(SHELL_CACHE)
+      .then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {}))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.filter((k) => k !== SHELL_CACHE).map((k) => caches.delete(k)))
+      )
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  // Nunca cachear /api/* ni sw.js para no servir sesiones ni datos viejos
+  if (url.pathname.startsWith('/api/') || url.pathname === '/sw.js') return;
+
+  const isImmutableAsset =
+    url.pathname.startsWith('/_expo/') ||
+    url.pathname.startsWith('/fonts/') ||
+    url.pathname.startsWith('/icons/');
+
+  if (isImmutableAsset) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(SHELL_CACHE).then((cache) => cache.put(req, copy));
+          }
+          return res;
+        });
+      })
+    );
+    return;
+  }
+
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(SHELL_CACHE).then((cache) => cache.put('/', copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match('/'))
+    );
+  }
 });
 
 self.addEventListener('push', (event) => {

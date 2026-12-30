@@ -20,6 +20,17 @@ tags:
 
 ---
 
+## 2026-12-29 · Física de Secado Open-Meteo y Caché Offline PWA (`BL-PWA-001`)
+
+- **Dominio (`packages/washy-core/`):**
+  - Creado `src/rules/dryingPhysics.ts` (`calculateDryingHoursAdvanced`) incorporando `wind_speed_10m`, `shortwave_radiation`, `uv_index` y `dew_point_2m` con límites `[1, 10]` h y 4 tests unitarios (`dryingPhysics.test.ts`).
+- **Cliente clima (`packages/washy-ui/src/shared/lib/weather.ts`):**
+  - Ampliada la consulta gratuita a Open-Meteo con las 4 variables nuevas manteniendo compatibilidad con `calculateDryingHours`.
+- **Service Worker (`packages/washy-ui/public/sw.js`):**
+  - Añadido caché offline ligero del shell (`washy-shell-v1`): *cache-first* para `/_expo/`, `/fonts/` e `/icons/`, *network-first* con fallback para navegación y exclusión explícita de `/api/*` y `/sw.js`.
+
+---
+
 ## 2026-12-29 · Google Calendar Fase 3 — Aviso *quiet* de juntas en Inicio (`BL-CTX-001`)
 
 - **Dominio (`packages/washy-core/`):**
