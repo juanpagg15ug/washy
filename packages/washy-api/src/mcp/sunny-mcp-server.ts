@@ -11,6 +11,7 @@ import {
   type ReconcilableBatchMetadata,
 } from 'washy-core/src/rules/reconciliation';
 import { checkSemaphore } from 'washy-core/src/rules/semaphore';
+import { suggestWashWindows } from 'washy-core/src/rules/washWindows';
 import type { CalendarSyncClient } from '../calendar';
 import type { BatchRow, WashyStore } from '../store';
 
@@ -43,6 +44,7 @@ const WASHY_MCP_INSTRUCTIONS = `Washy OS — Sunny MCP Server v1.0 (ADHD Laundry
 
 ENTRYPOINTS:
 - Start with get_washy_status to check active slots (Lavadora / Tendedero / Cubeta), WIP (max 2), solar semaphore, and any Google Calendar meeting overlap.
+- Use suggest_best_wash_windows during Sunsama Daily Planning ("¿a qué hora hoy o mañana tengo tiempo de lavar?") to get top conflict-free solar windows.
 - Use list_waiting_batches to inspect the waiting queue ("En espera") with batchNumber (T-NNN) and scheduled dates.
 - Use get_batch_detail to inspect a specific batch by batchId or batchNumber (e.g. "T-001").
 - Use list_categories_and_rules for the care dictionary (wash rules, temps, durations).
@@ -218,6 +220,62 @@ export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
           defaultWasherMins: bootstrap.settings.defaultWasherMins,
           autoDoneDaysThreshold: bootstrap.settings.autoDoneDaysThreshold,
         },
+      });
+    }
+  );
+
+  server.registerTool(
+    'suggest_best_wash_windows',
+    {
+      title: 'Suggest Best Wash Windows',
+      description:
+        '[Sunsama Daily Planning] Sugiere las mejores horas hoy o mañana para lavar cruzando ventana solar, duración de lavadora y bloques ocupados de Google Calendar (inicio y momento de colgar libres).',
+      inputSchema: {
+        daysAhead: z.number().int().min(1).max(3).optional(),
+        sunsetHour: z.number().min(12).max(22).optional(),
+        dryingHours: z.number().min(1).max(10).optional(),
+        washerMins: z.number().int().min(15).max(180).optional(),
+        maxResults: z.number().int().min(1).max(6).optional(),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args) => {
+      const settings = await store.getEffectiveSettings(defaultUserId);
+      const calConn = await store.getGoogleCalendarConnection(defaultUserId);
+      const now = new Date();
+      const daysAhead = args.daysAhead ?? 2;
+      let busyIntervals: Array<{ start: string; end: string }> = [];
+      let calendarChecked = false;
+
+      if (calConn && calConn.enabled && calendarClient.listBusyIntervals) {
+        try {
+          const max = new Date(now.getTime() + daysAhead * 24 * 60 * 60 * 1000);
+          const res = await calendarClient.listBusyIntervals(
+            calConn,
+            now.toISOString(),
+            max.toISOString()
+          );
+          busyIntervals = res.busy;
+          calendarChecked = true;
+        } catch {
+          calendarChecked = false;
+        }
+      }
+
+      const windows = suggestWashWindows({
+        nowMs: now.getTime(),
+        daysAhead,
+        washerMins: args.washerMins ?? settings.defaultWasherMins ?? 30,
+        dryingHours: args.dryingHours ?? 4,
+        sunsetHour: args.sunsetHour ?? 18,
+        busyIntervals,
+        maxResults: args.maxResults ?? 3,
+      });
+
+      return toToolResult({
+        ok: true,
+        calendarChecked,
+        windows,
       });
     }
   );
