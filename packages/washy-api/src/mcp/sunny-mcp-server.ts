@@ -132,11 +132,148 @@ function serializeBatchSummary(batch: BatchRow, allBatches: BatchRow[]) {
   };
 }
 
+const WASHY_RITUAL_RULES_MARKDOWN = `# Washy OS — Reglas del Ritual (Grounding para Sunny)
+
+- **Límite físico (WIP = 2):** máximo 2 tandas activas al mismo tiempo.
+- **Mutex Lavadora vs. Cubeta:** \`SOAKING\` con \`soakingLocation: "BUCKET"\` NO ocupa la lavadora; \`WASHING\` y \`SOAKING\` en lavadora sí la ocupan.
+- **Sin culpa y sin gamificación:** prohibido usar rachas, puntos o lenguaje punitivo. Si una tanda limpia lleva varios días en \`READY_TO_FOLD\`, \`AUTO_DONE_CHAIR_BUFFER\` la cierra automáticamente.
+- **Opción segura (ante la duda):** agua fría + ciclo delicado.
+- **Rescate anti-humedad (> 3 h):** en vez de repetir alertas, ofrecer **Ya colgué** o **Enjuague 15m**.
+- **Sunsama / Google Calendar:** siempre preguntar antes de crear/mover eventos (*Ask first*). Usar la etiqueta \`#\` configurada en Washy (ej. \`#hogar\`).`;
+
 export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
   const { store, calendarClient, defaultUserId, syncBatchToCalendar } = deps;
   const server = new McpServer(
-    { name: 'washy', version: '1.0.0' },
+    { name: 'washy', version: '1.1.0' },
     { instructions: WASHY_MCP_INSTRUCTIONS }
+  );
+
+  server.registerResource(
+    'washy-ritual-rules',
+    'washy://rules/ritual',
+    {
+      title: 'Reglas del Ritual Washy',
+      description: 'Principios operativos (WIP=2, mutex lavadora/cubeta, opción segura, sin culpa y protocolo de rescate) para grounding de Sunny.',
+      mimeType: 'text/markdown',
+    },
+    async () => ({
+      contents: [
+        {
+          uri: 'washy://rules/ritual',
+          mimeType: 'text/markdown',
+          text: WASHY_RITUAL_RULES_MARKDOWN,
+        },
+      ],
+    })
+  );
+
+  server.registerTool(
+    'get_ritual_triage',
+    {
+      title: 'Get Ritual Triage',
+      description:
+        '[Morning / Sunsama Briefing] Combina estado activo, rescate anti-humedad pendiente, sugerencia de intercambio por clima (tanda pesada vs ligera), próxima ventana solar libre en Calendar y planificación en reversa opcional antes de un evento/viaje (targetDeadlineIso).',
+      inputSchema: {
+        sunsetHour: z.number().min(12).max(22).optional(),
+        dryingHours: z.number().min(1).max(10).optional(),
+        rainLikely: z.boolean().optional(),
+        targetDeadlineIso: z.string().datetime().optional(),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args) => {
+      const bootstrap = await store.getBootstrapData(defaultUserId);
+      const allBatches = bootstrap.batches;
+      const active = allBatches.filter((b) =>
+        ['SOAKING', 'WASHING', 'DRYING', 'READY_TO_FOLD'].includes(b.status)
+      );
+      const waiting = allBatches.filter((b) => b.status === 'BACKLOG');
+      const now = new Date();
+      const nowMs = now.getTime();
+
+      const rescueCandidates = active
+        .filter((b) => {
+          if (b.status !== 'WASHING') return false;
+          const m = (b.metadata ?? {}) as Record<string, unknown>;
+          return Boolean(
+            m.needsHangingAlert ||
+              typeof m.machineFinishedAt === 'number' ||
+              (typeof m.expectedMachineFinishAt === 'number' && nowMs >= m.expectedMachineFinishAt)
+          );
+        })
+        .map((b) => serializeBatchSummary(b, allBatches));
+
+      const semaphore = checkSemaphore(
+        now,
+        args.sunsetHour ?? 18,
+        args.dryingHours ?? 4,
+        args.rainLikely ?? false
+      );
+
+      let swapSuggestion: string | null = null;
+      if (semaphore.color === 'RED' && waiting.length >= 2) {
+        const heavy = waiting.find((b) =>
+          /sábana|sabana|toalla|jean|pesad|resistente/i.test(
+            JSON.stringify(b.metadata ?? '')
+          )
+        );
+        const light = waiting.find((b) =>
+          /deport|gym|sintét|sintet|suave|playera/i.test(
+            JSON.stringify(b.metadata ?? '')
+          )
+        );
+        if (heavy && light && heavy.id !== light.id) {
+          swapSuggestion = `Clima desfavorable para secado exterior: conviene intercambiar la tanda pesada por la ligera (${serializeBatchSummary(light, allBatches).batchNumber}) y dejar la pesada para el próximo día seco.`;
+        }
+      }
+
+      const calConn = await store.getGoogleCalendarConnection(defaultUserId);
+      let busyIntervals: Array<{ start: string; end: string }> = [];
+      let calendarChecked = false;
+      if (calConn && calConn.enabled && calendarClient.listBusyIntervals) {
+        try {
+          const max = new Date(nowMs + 2 * 24 * 60 * 60 * 1000);
+          const busyRes = await calendarClient.listBusyIntervals(
+            calConn,
+            now.toISOString(),
+            max.toISOString()
+          );
+          busyIntervals = busyRes.busy;
+          calendarChecked = true;
+        } catch {
+          calendarChecked = false;
+        }
+      }
+
+      const windows = suggestWashWindows({
+        nowMs,
+        daysAhead: 2,
+        washerMins: bootstrap.settings.defaultWasherMins ?? 30,
+        dryingHours: args.dryingHours ?? 4,
+        sunsetHour: args.sunsetHour ?? 18,
+        busyIntervals,
+        maxResults: 3,
+      });
+
+      const deadlineMs = args.targetDeadlineIso ? Date.parse(args.targetDeadlineIso) : NaN;
+      const windowsBeforeDeadline = Number.isFinite(deadlineMs)
+        ? windows.filter((w) => Date.parse(w.dryFinishIso) <= deadlineMs)
+        : windows;
+
+      return toToolResult({
+        ok: true,
+        rescueNeeded: rescueCandidates.length > 0,
+        rescueCandidates,
+        semaphore,
+        swapSuggestion,
+        calendarChecked,
+        bestWindow: windowsBeforeDeadline[0] ?? windows[0] ?? null,
+        deadlineMet: Number.isFinite(deadlineMs) ? windowsBeforeDeadline.length > 0 : null,
+        waitingCount: waiting.length,
+        wipCount: countActiveWip(active),
+        maxWip: 2,
+      });
+    }
   );
 
   server.registerTool(

@@ -941,6 +941,7 @@ describe('washy-api HTTP integration tests', () => {
       const listJson = await listRes.json();
       const toolNames = (listJson.result?.tools ?? []).map((t: { name: string }) => t.name);
       expect(toolNames).toContain('get_washy_status');
+      expect(toolNames).toContain('get_ritual_triage');
       expect(toolNames).toContain('suggest_best_wash_windows');
       expect(toolNames).toContain('list_waiting_batches');
       expect(toolNames).toContain('schedule_batch');
