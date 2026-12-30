@@ -30,6 +30,7 @@ import {
   type OAuthStatePayload,
   type SessionPayload,
 } from './auth';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   createGoogleCalendarClient,
   createNoopCalendarClient,
@@ -37,6 +38,7 @@ import {
   normalizeEventTag,
   type CalendarSyncClient,
 } from './calendar';
+import { createWashyMcpServer, verifySunnyMcpApiKey } from './mcp/sunny-mcp-server';
 import {
   createNoopPushDispatcher,
   createWebPushDispatcher,
@@ -834,6 +836,79 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
         secure: useSecureCookie,
       });
       sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearSessionCookie });
+      return;
+    }
+
+    // ==========================
+    // SUNNY MCP (/api/mcp) — Fail-closed con SUNNY_MCP_API_KEY
+    // ==========================
+    if (pathname === '/api/mcp') {
+      if (method !== 'POST') {
+        res.statusCode = 405;
+        res.setHeader('Allow', 'POST, OPTIONS');
+        sendJson(res, 405, {
+          jsonrpc: '2.0',
+          error: { code: -32000, message: 'Method not allowed. Use stateless POST /api/mcp.' },
+          id: null,
+        });
+        return;
+      }
+
+      const authCheck = verifySunnyMcpApiKey(req, process.env);
+      if (!authCheck.ok) {
+        sendJson(res, authCheck.status, { ok: false, error: authCheck.error });
+        return;
+      }
+
+      let parsedBody: unknown;
+      try {
+        parsedBody = await readJsonBody(req);
+      } catch {
+        sendJson(res, 400, {
+          jsonrpc: '2.0',
+          error: { code: -32700, message: 'Parse error' },
+          id: null,
+        });
+        return;
+      }
+
+      const mcpUserId =
+        (await store.listBatches())[0]?.ownerId || DEFAULT_LOCAL_USER_ID;
+      const mcpServer = createWashyMcpServer({
+        store,
+        calendarClient,
+        defaultUserId: mcpUserId,
+        syncBatchToCalendar: async (uid, batch) => {
+          const resSync = await syncBatchWithCalendar({
+            store,
+            calendarClient,
+            authConfig,
+            userId: uid,
+            batch,
+          });
+          return resSync.updatedBatch ?? batch;
+        },
+      });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      });
+
+      try {
+        await mcpServer.connect(transport);
+        await transport.handleRequest(req, res, parsedBody);
+      } catch (err) {
+        console.error('[washy-api:mcp]', err instanceof Error ? err.message : err);
+        if (!res.headersSent) {
+          sendJson(res, 500, {
+            jsonrpc: '2.0',
+            error: { code: -32603, message: 'Error interno del servidor MCP.' },
+            id: null,
+          });
+        }
+      } finally {
+        await mcpServer.close().catch(() => {});
+      }
       return;
     }
 

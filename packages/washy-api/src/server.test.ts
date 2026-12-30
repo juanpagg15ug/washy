@@ -895,4 +895,100 @@ describe('washy-api HTTP integration tests', () => {
       await srv.close();
     }
   });
+
+  it('expone Sunny MCP stateless en POST /api/mcp (fail-closed con SUNNY_MCP_API_KEY, tools list y llamada)', async () => {
+    const prevKey = process.env.SUNNY_MCP_API_KEY;
+    const srv = await startTestServer({ authRequired: false, staticDir, withCalendar: true });
+    try {
+      // GET devuelve 405
+      const getRes = await fetch(`${srv.baseUrl}/api/mcp`);
+      expect(getRes.status).toBe(405);
+
+      // Sin SUNNY_MCP_API_KEY -> 503 fail-closed
+      delete process.env.SUNNY_MCP_API_KEY;
+      const noKeyRes = await fetch(`${srv.baseUrl}/api/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      expect(noKeyRes.status).toBe(503);
+
+      // Clave válida -> 401 con clave errónea
+      const testKey = 'washy-sunny-mcp-test-key-0123456789';
+      process.env.SUNNY_MCP_API_KEY = testKey;
+      const badKeyRes = await fetch(`${srv.baseUrl}/api/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: 'Bearer wrong-key',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      expect(badKeyRes.status).toBe(401);
+
+      // tools/list con clave válida
+      const listRes = await fetch(`${srv.baseUrl}/api/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${testKey}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      });
+      expect(listRes.status).toBe(200);
+      const listJson = await listRes.json();
+      const toolNames = (listJson.result?.tools ?? []).map((t: { name: string }) => t.name);
+      expect(toolNames).toContain('get_washy_status');
+      expect(toolNames).toContain('list_waiting_batches');
+      expect(toolNames).toContain('schedule_batch');
+      expect(toolNames).toContain('update_batch_status');
+
+      // schedule_batch + get_washy_status via MCP
+      const schedRes = await fetch(`${srv.baseUrl}/api/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'x-api-key': testKey,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'schedule_batch',
+            arguments: { label: 'Sábanas MCP', scheduledAtIso: '2026-12-30T16:00:00.000Z' },
+          },
+        }),
+      });
+      expect(schedRes.status).toBe(200);
+      const schedJson = await schedRes.json();
+      expect(schedJson.result?.structuredContent?.ok).toBe(true);
+      expect(schedJson.result?.structuredContent?.batch?.batchNumber).toBe('T-001');
+
+      const statusRes = await fetch(`${srv.baseUrl}/api/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${testKey}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'get_washy_status', arguments: {} },
+        }),
+      });
+      expect(statusRes.status).toBe(200);
+      const statusJson = await statusRes.json();
+      expect(statusJson.result?.structuredContent?.waitingCount).toBe(1);
+    } finally {
+      if (prevKey === undefined) delete process.env.SUNNY_MCP_API_KEY;
+      else process.env.SUNNY_MCP_API_KEY = prevKey;
+      await srv.close();
+    }
+  });
 });

@@ -27,7 +27,7 @@ tags:
 
 ## Sección A · En Proceso (`state: in_progress`)
 
-_Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + Google OAuth), `BL-QA-002`, **`BL-NUDGE-001`** (**Tus dispositivos**), **`BL-CTX-001`** (**Google Calendar** completo con `#` Sunsama, `calendarId`, `freeBusy`, limpieza *zombie* y aviso *quiet* en Inicio) y **`BL-PWA-001`** (**Open-Meteo** ampliado + caché offline PWA) ya están completados. Siguiente prioridad: **`BL-NUDGE-002`** (canal de respaldo Telegram/`ntfy`) o **`BL-MCP-001`** (Sunny MCP `/api/mcp`)._
+_Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + Google OAuth), `BL-QA-002`, **`BL-NUDGE-001`** (**Tus dispositivos**), **`BL-CTX-001`** (**Google Calendar**), **`BL-PWA-001`** (**Open-Meteo** + caché offline PWA) y **`BL-MCP-001`** (**Sunny MCP** `/api/mcp`) ya están completados. Siguiente prioridad: **`BL-NUDGE-002`** (canal de respaldo Telegram/`ntfy`)._
 
 ---
 
@@ -54,16 +54,6 @@ _Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + G
 - **Módulos:** `packages/washy-core/src/db/schema.ts`, `packages/washy-api/src/`
 - **Criterios de aceptación:**
   - Alimentación manual/webhook (`activityLogs`, Health Connect / Samsung Routines) para ajustar `priorityScore` sin saturar la pantalla principal.
-
-#### `BL-MCP-001` — Servidor Sunny MCP (`/api/mcp`) para Washy
-- **Estado:** `PENDIENTE`
-- **Ventana objetivo:** `2027-02-15 .. 2027-03-15`
-- **Dependencias:** `BL-NUDGE-001` (API privada `washy-api` en producción)
-- **Módulos:** `packages/washy-api/src/mcp/`, `packages/washy-core/src/rules/`
-- **Criterios de aceptación:**
-  - Endpoint HTTP MCP autenticado embebido en `washy-api` (`/api/mcp`) usando el SDK oficial **`@modelcontextprotocol/sdk`** (MIT, sin levantar otro servicio en Railway), siguiendo la arquitectura de `CoordinaSalud` (`sunny-mcp-service`).
-  - Tools de solo lectura y mutación segura reutilizando las reglas puras de `washy-core`: consultar semáforo solar/espacios activos, listar `En espera`, agendar tanda y avanzar estado respetando WIP = 2 y mutex lavadora/cubeta.
-  - Token/clave revocable dedicado en Railway (*fail-closed*) y pruebas de integración HTTP.
 
 #### `BL-NAT-001` — Portabilidad nativa Android/iOS (`lucide-react-native` + `SafeAreaProvider`)
 - **Estado:** `PENDIENTE`

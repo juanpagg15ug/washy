@@ -20,6 +20,15 @@ tags:
 
 ---
 
+## 2026-12-29 · Servidor Sunny MCP (`BL-MCP-001` — `POST /api/mcp`)
+
+- **Arquitectura (`packages/washy-api/src/mcp/sunny-mcp-server.ts`):** Mismo patrón stateless de `CoordinaSalud` usando `@modelcontextprotocol/sdk` (`StreamableHTTPServerTransport` con `enableJsonResponse: true`) y `zod`.
+- **Seguridad *fail-closed*:** Requiere `SUNNY_MCP_API_KEY` (mínimo 24 caracteres) vía `Authorization: Bearer ...` o `x-api-key` con `crypto.timingSafeEqual` (`503` si no está configurada, `401` si es inválida, `405` para `GET`/`DELETE`).
+- **6 Tools reutilizando `washy-core`:** `get_washy_status` (incluye cruce con Google Calendar si está conectado), `list_waiting_batches`, `get_batch_detail`, `list_categories_and_rules`, `schedule_batch` (*Ask first*, asigna folio `T-NNN` y sincroniza Calendar) y `update_batch_status` (*Ask first*, respeta `WIP = 2` y mutex Lavadora/Cubeta).
+- **Pruebas:** Suite HTTP en `packages/washy-api/src/server.test.ts`.
+
+---
+
 ## 2026-12-29 · Física de Secado Open-Meteo y Caché Offline PWA (`BL-PWA-001`)
 
 - **Dominio (`packages/washy-core/`):**
