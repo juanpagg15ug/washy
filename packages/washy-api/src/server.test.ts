@@ -266,6 +266,9 @@ function createMockCalendarClient(state: TestMemoryState): CalendarSyncClient {
       state.calendarCalls.push({ action: 'DELETE', eventId });
       return { ok: true };
     },
+    async listBusyIntervals(_conn, timeMinIso, timeMaxIso) {
+      return { busy: [{ start: timeMinIso, end: timeMaxIso }] };
+    },
   };
 }
 
@@ -830,6 +833,47 @@ describe('washy-api HTTP integration tests', () => {
       ).json();
       expect(doneRes.batch.metadata.googleEventId).toBeUndefined();
       expect(srv.state.calendarCalls[1]).toEqual({ action: 'DELETE', eventId: 'gcal-evt-1' });
+
+      // Guardar calendarId personalizado y etiqueta Sunsama
+      const cfgRes = await (
+        await fetch(`${srv.baseUrl}/api/calendar/status`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ calendarId: 'washy-custom@group.calendar.google.com', eventTag: 'lavado' }),
+        })
+      ).json();
+      expect(cfgRes).toMatchObject({
+        ok: true,
+        calendarId: 'washy-custom@group.calendar.google.com',
+        eventTag: '#lavado',
+      });
+
+      // Consulta freeBusy (sin filtrar tokens)
+      const busyRes = await (await fetch(`${srv.baseUrl}/api/calendar/busy?hours=6`)).json();
+      expect(busyRes.ok).toBe(true);
+      expect(busyRes.busy.length).toBe(1);
+
+      // Limpieza zombie cuando AUTO_DONE_CHAIR_BUFFER cierra una tanda con googleEventId
+      srv.state.calendarCalls.length = 0;
+      const zombieBatch = (
+        await (
+          await fetch(`${srv.baseUrl}/api/batches`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: 'READY_TO_FOLD',
+              metadata: {
+                dryingFinishedAt: Date.now() - 5 * 24 * 60 * 60 * 1000,
+                googleEventId: 'gcal-zombie-1',
+              },
+            }),
+          })
+        ).json()
+      ).batch;
+      await fetch(`${srv.baseUrl}/api/reconcile`, { method: 'POST' });
+      expect(srv.state.batches.find((b) => b.id === zombieBatch.id)?.status).toBe('DONE');
+      expect(srv.state.batches.find((b) => b.id === zombieBatch.id)?.metadata).not.toHaveProperty('googleEventId');
+      expect(srv.state.calendarCalls).toEqual([{ action: 'DELETE', eventId: 'gcal-zombie-1' }]);
 
       // Pausar y desconectar
       const pauseRes = await (

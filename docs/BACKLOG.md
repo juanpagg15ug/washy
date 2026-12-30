@@ -56,14 +56,13 @@ _Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + G
 
 ### Ventana Febrero–Marzo 2027 (Integraciones Ecosistema y Portabilidad Nativa)
 
-#### `BL-CTX-001` — Google Calendar: lectura de juntas, bloqueo de semáforo y eventos zombie (Fase 2)
-- **Estado:** `PENDIENTE` (MVP de escritura/sincronización ya entregado en `2026-12-29`)
+#### `BL-CTX-001` — Google Calendar: aviso visual de juntas en Inicio y contexto salud (Fase 3)
+- **Estado:** `PENDIENTE` (MVP escritura + etiqueta `#` Sunsama + `calendarId` + `freeBusy` + limpieza *zombie* ya entregados en `2026-12-29`)
 - **Ventana objetivo:** `2027-01-10 .. 2027-02-10`
 - **Dependencias:** `BL-NUDGE-001` (infraestructura PostgreSQL + Google OAuth `washy-os-app` ya activa)
-- **Módulos:** `packages/washy-core/src/db/schema.ts`, `packages/washy-api/src/`, `packages/washy-ui/app/(tabs)/index.tsx`, `packages/washy-ui/app/settings.tsx`
+- **Módulos:** `packages/washy-ui/app/(tabs)/index.tsx`, `packages/washy-core/src/rules/`
 - **Criterios de aceptación:**
-  - Bloqueo proactivo del semáforo cuando una tanda terminaría durante una junta (mismo patrón que `CoordinaSalud`, usando `freebusy` / lectura de eventos).
-  - Limpieza automática de eventos *zombie* al disparar `AUTO_DONE_CHAIR_BUFFER`.
+  - Mostrar aviso *quiet* en el semáforo de Inicio cuando `/api/calendar/busy` detecte choque con una junta.
   - Alimentación manual/webhook (`activityLogs`, Health Connect / Samsung Routines) para ajustar `priorityScore` sin saturar la pantalla principal.
 
 #### `BL-MCP-001` — Servidor Sunny MCP (`/api/mcp`) para Washy

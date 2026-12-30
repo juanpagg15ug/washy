@@ -20,6 +20,16 @@ tags:
 
 ---
 
+## 2026-12-29 · Google Calendar Fase 2 (`freeBusy`, limpieza *zombie*, `calendarId` y `#` Sunsama)
+
+- **Diagnóstico y habilitación:** Habilitada `calendar-json.googleapis.com` en `washy-os-app` y añadida lectura de `error.message` / `reason` de Google en `packages/washy-api/src/calendar.ts`.
+- **Sincronización y contexto:**
+  - Limpieza automática de eventos *zombie* (`googleEventId`) cuando `AUTO_DONE_CHAIR_BUFFER` cierra una tanda en `runReconciliationPass`.
+  - Endpoint protegido `GET /api/calendar/busy?hours=12` sobre Google Calendar `freeBusy` (sin filtrar tokens).
+  - Soporte de **etiqueta `#` para Sunsama** (`event_tag`) y **calendario destino (`calendar_id`)** configurables desde `app/settings.tsx`.
+
+---
+
 ## 2026-12-29 · Google Calendar MVP (`BL-CTX-001` — Escritura y Sincronización)
 
 - **Esquema (`packages/washy-core/`):**

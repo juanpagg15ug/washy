@@ -208,10 +208,12 @@ async function dispatchPushToUser(
 export async function runReconciliationPass(input: {
   store: WashyStore;
   pushDispatcher: PushDispatcher;
+  calendarClient?: CalendarSyncClient;
+  authConfig?: AuthConfig;
   fallbackUserId?: string;
   nowMs?: number;
 }) {
-  const { store, pushDispatcher, fallbackUserId, nowMs = Date.now() } = input;
+  const { store, pushDispatcher, calendarClient, authConfig, fallbackUserId, nowMs = Date.now() } = input;
   const candidateBatches = await store.listCandidateBatchesForReconcile();
   const notifications: Array<{
     batchId: string;
@@ -253,7 +255,7 @@ export async function runReconciliationPass(input: {
     });
 
     if (decision.action === 'AUTO_DONE_CHAIR_BUFFER') {
-      await store.updateBatch({
+      const updatedDone = await store.updateBatch({
         batchId: batch.id,
         status: 'DONE',
         metadata: metadata as Record<string, unknown>,
@@ -269,6 +271,16 @@ export async function runReconciliationPass(input: {
           idleDays: decision.idleDays,
         },
       });
+      // Limpieza de evento zombie en Google Calendar si existía
+      if (calendarClient && authConfig) {
+        await syncBatchWithCalendar({
+          store,
+          calendarClient,
+          authConfig,
+          userId: targetUserId,
+          batch: updatedDone,
+        });
+      }
       continue;
     }
 
@@ -1162,6 +1174,47 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/calendar/busy') {
+        const conn = await store.getGoogleCalendarConnection(user.id);
+        if (!conn || !conn.enabled || !hasCalendarScope(conn.scope)) {
+          sendJson(res, 200, { ok: false, busy: [], reason: 'NOT_CONNECTED' });
+          return;
+        }
+        if (!calendarClient.listBusyIntervals) {
+          sendJson(res, 200, { ok: false, busy: [], reason: 'NOT_SUPPORTED' });
+          return;
+        }
+        const hoursParam = Number.parseInt(url.searchParams.get('hours') ?? '12', 10);
+        const hours = Number.isFinite(hoursParam) ? Math.min(48, Math.max(1, hoursParam)) : 12;
+        const timeMin = new Date();
+        const timeMax = new Date(timeMin.getTime() + hours * 60 * 60 * 1000);
+        try {
+          const result = await calendarClient.listBusyIntervals(
+            conn,
+            timeMin.toISOString(),
+            timeMax.toISOString()
+          );
+          if (result.updatedToken) {
+            await store.updateGoogleCalendarSyncState({
+              userId: user.id,
+              accessToken: result.updatedToken.accessToken,
+              expiresAt: result.updatedToken.expiresAt,
+            });
+          }
+          sendJson(res, 200, {
+            ok: true,
+            busy: result.busy,
+            timeMin: timeMin.toISOString(),
+            timeMax: timeMax.toISOString(),
+          });
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : 'No pudimos consultar disponibilidad.';
+          sendJson(res, 200, { ok: false, busy: [], reason: message });
+        }
+        return;
+      }
+
       if (method === 'DELETE' && pathname === '/api/calendar/connection') {
         await store.deleteGoogleCalendarConnection(user.id);
         sendJson(res, 200, { ok: true });
@@ -1368,6 +1421,8 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
         const result = await runReconciliationPass({
           store,
           pushDispatcher,
+          calendarClient,
+          authConfig,
           fallbackUserId: user.id,
         });
         sendJson(res, 200, result);
@@ -1455,6 +1510,9 @@ async function start(): Promise<void> {
 
   const vapidConfig = loadVapidConfig(process.env);
   const pushDispatcher = createWebPushDispatcher(vapidConfig);
+  const calendarClient = authConfig.googleConfigured
+    ? createGoogleCalendarClient(authConfig)
+    : createNoopCalendarClient();
 
   const { db, pool } = await import('./db');
   await runMigrations(pool);
@@ -1466,6 +1524,7 @@ async function start(): Promise<void> {
     store,
     staticDir,
     pushDispatcher,
+    calendarClient,
     port,
   });
 
@@ -1474,7 +1533,7 @@ async function start(): Promise<void> {
   const ticker = setInterval(() => {
     if (reconciling) return;
     reconciling = true;
-    runReconciliationPass({ store, pushDispatcher })
+    runReconciliationPass({ store, pushDispatcher, calendarClient, authConfig })
       .catch((err) => {
         console.error('[washy-api:ticker]', err instanceof Error ? err.message : err);
       })

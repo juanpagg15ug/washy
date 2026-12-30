@@ -31,6 +31,11 @@ export interface CalendarEventSyncInput {
   appOrigin: string;
 }
 
+export interface CalendarBusyInterval {
+  start: string;
+  end: string;
+}
+
 export interface CalendarSyncClient {
   upsertBatchEvent(
     conn: GoogleCalendarConnectionRecord,
@@ -40,6 +45,11 @@ export interface CalendarSyncClient {
     conn: GoogleCalendarConnectionRecord,
     eventId: string
   ): Promise<{ ok: boolean; updatedToken?: CalendarTokenUpdate }>;
+  listBusyIntervals?(
+    conn: GoogleCalendarConnectionRecord,
+    timeMinIso: string,
+    timeMaxIso: string
+  ): Promise<{ busy: CalendarBusyInterval[]; updatedToken?: CalendarTokenUpdate }>;
 }
 
 export function normalizeEventTag(raw: string | null | undefined): string | null {
@@ -229,6 +239,41 @@ export function createGoogleCalendarClient(authConfig: AuthConfig): CalendarSync
           `Error al quitar el evento de Google Calendar (HTTP ${res.status}).`
         )
       );
+    },
+
+    async listBusyIntervals(conn, timeMinIso, timeMaxIso) {
+      const { token, updatedToken } = await getValidAccessToken(conn);
+      const calendarId = conn.calendarId || 'primary';
+      const res = await fetch('https://www.googleapis.com/calendar/v3/freeBusy', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          timeMin: timeMinIso,
+          timeMax: timeMaxIso,
+          items: [{ id: calendarId }],
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(
+          await readGoogleErrorMessage(
+            res,
+            `Error al consultar disponibilidad en Google Calendar (HTTP ${res.status}).`
+          )
+        );
+      }
+      const data = (await res.json()) as {
+        calendars?: Record<string, { busy?: Array<{ start?: string; end?: string }> }>;
+      };
+      const rawBusy = data.calendars?.[calendarId]?.busy ?? [];
+      const busy: CalendarBusyInterval[] = rawBusy
+        .filter((b): b is { start: string; end: string } =>
+          typeof b.start === 'string' && typeof b.end === 'string'
+        )
+        .map((b) => ({ start: b.start, end: b.end }));
+      return { busy, updatedToken };
     },
   };
 }

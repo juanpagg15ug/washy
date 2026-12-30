@@ -106,6 +106,7 @@ export default function SettingsScreen() {
 
   const [calStatus, setCalStatus] = useState<GoogleCalendarStatus | null>(null);
   const [calTagInput, setCalTagInput] = useState('');
+  const [calIdInput, setCalIdInput] = useState('primary');
   const [calBusy, setCalBusy] = useState(false);
   const [calNotice, setCalNotice] = useState<{
     tone: 'success' | 'warning' | 'error' | 'info';
@@ -117,6 +118,7 @@ export default function SettingsScreen() {
       const status = await fetchCalendarStatus();
       setCalStatus(status);
       setCalTagInput(status.eventTag ?? '');
+      setCalIdInput(status.calendarId || 'primary');
     } catch {
       setCalStatus(null);
     }
@@ -413,20 +415,25 @@ export default function SettingsScreen() {
   const handleSaveCalendarTag = async () => {
     setCalBusy(true);
     setCalNotice(null);
-    const trimmed = calTagInput.trim();
+    const trimmedTag = calTagInput.trim();
+    const trimmedCalId = calIdInput.trim() || 'primary';
     try {
-      const res = await updateCalendarSettings({ eventTag: trimmed || null });
+      const res = await updateCalendarSettings({
+        eventTag: trimmedTag || null,
+        calendarId: trimmedCalId,
+      });
       await refreshCalendarState();
+      const targetLabel = res.calendarId === 'primary' ? 'tu calendario principal' : 'el calendario seleccionado';
       setCalNotice({
         tone: 'success',
         message: res.eventTag
-          ? `Etiqueta guardada: ${res.eventTag}. Se agregará a tus eventos en Calendar y Sunsama.`
-          : 'Se quitó la etiqueta de los eventos.',
+          ? `Guardado: ${targetLabel} con etiqueta ${res.eventTag}.`
+          : `Guardado: ${targetLabel} sin etiqueta adicional.`,
       });
     } catch {
       setCalNotice({
         tone: 'error',
-        message: 'No pudimos guardar la etiqueta.',
+        message: 'No pudimos guardar la configuración de Google Calendar.',
       });
     } finally {
       setCalBusy(false);
@@ -1100,9 +1107,29 @@ export default function SettingsScreen() {
                           },
                         ]}
                       />
+                      <Text style={[typography.meta, { color: colors.muted }]}>
+                        Calendario destino (usa &quot;primary&quot; o el ID de tu calendario Washy)
+                      </Text>
+                      <TextInput
+                        value={calIdInput}
+                        onChangeText={setCalIdInput}
+                        placeholder="primary"
+                        placeholderTextColor={colors.muted}
+                        maxLength={128}
+                        accessibilityLabel="ID de calendario de Google"
+                        style={[
+                          typography.body,
+                          styles.renameInput,
+                          {
+                            color: colors.ink,
+                            backgroundColor: colors.surfaceElevated,
+                            borderColor: colors.borderInteractive,
+                          },
+                        ]}
+                      />
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel="Guardar etiqueta para Sunsama"
+                        accessibilityLabel="Guardar configuración de Google Calendar"
                         disabled={calBusy}
                         onPress={handleSaveCalendarTag}
                         style={[
@@ -1114,7 +1141,7 @@ export default function SettingsScreen() {
                           },
                         ]}
                       >
-                        <Text style={[typography.meta, { color: colors.ink }]}>Guardar etiqueta</Text>
+                        <Text style={[typography.meta, { color: colors.ink }]}>Guardar ajustes de calendario</Text>
                       </Pressable>
                     </View>
 

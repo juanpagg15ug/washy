@@ -328,3 +328,11 @@ export function syncCalendarNow(): Promise<{
 export function disconnectCalendar(): Promise<{ ok: boolean }> {
   return apiFetch('/api/calendar/connection', { method: 'DELETE' });
 }
+
+export function fetchCalendarBusy(hours = 12): Promise<{
+  ok: boolean;
+  busy: Array<{ start: string; end: string }>;
+  reason?: string;
+}> {
+  return apiFetch(`/api/calendar/busy?hours=${encodeURIComponent(String(hours))}`);
+}
