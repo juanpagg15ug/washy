@@ -20,6 +20,17 @@ tags:
 
 ---
 
+## 2026-12-29 · Google Calendar Fase 3 — Aviso *quiet* de juntas en Inicio (`BL-CTX-001`)
+
+- **Dominio (`packages/washy-core/`):**
+  - Creado `src/rules/calendarConflict.ts` (`findCalendarConflict`) con margen de 10 minutos alrededor del fin estimado de lavadora y 4 tests unitarios (`calendarConflict.test.ts`).
+- **Inicio (`packages/washy-ui/app/(tabs)/index.tsx`):**
+  - Consulta *fail-soft* a `GET /api/calendar/busy?hours=8` junto a `fetchBootstrap()`.
+  - Muestra un `InlineNotice` *quiet* (`tone="warning"`) cuando una junta coincide con el fin de la lavadora y la máquina está libre, sugiriendo agendar o usar remojo sin bloquear al usuario.
+- **E2E (`packages/washy-ui/e2e/audit-api.cjs`):** Mock de `GET /api/calendar/busy`.
+
+---
+
 ## 2026-12-29 · Google Calendar Fase 2 (`freeBusy`, limpieza *zombie*, `calendarId` y `#` Sunsama)
 
 - **Diagnóstico y habilitación:** Habilitada `calendar-json.googleapis.com` en `washy-os-app` y añadida lectura de `error.message` / `reason` de Google en `packages/washy-api/src/calendar.ts`.

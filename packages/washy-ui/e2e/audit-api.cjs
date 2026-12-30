@@ -300,6 +300,17 @@ async function installAuditApi(page, options = {}) {
       return;
     }
 
+    if (method === 'GET' && pathname === '/api/calendar/busy') {
+      await route.fulfill({
+        status: 200,
+        json: {
+          ok: Boolean(options.calendarBusyIntervals?.length),
+          busy: Array.isArray(options.calendarBusyIntervals) ? options.calendarBusyIntervals : [],
+        },
+      });
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/settings') {
       await route.fulfill({ status: 200, json: { settings: state.settings } });
       return;

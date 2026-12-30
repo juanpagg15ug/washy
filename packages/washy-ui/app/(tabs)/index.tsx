@@ -17,6 +17,10 @@ import {
   type ReconcilableBatchMetadata,
 } from 'washy-core/src/rules/reconciliation';
 import { resolveBatchNumber } from 'washy-core/src/rules/batchNumber';
+import {
+  findCalendarConflict,
+  type CalendarConflictResult,
+} from 'washy-core/src/rules/calendarConflict';
 import { checkSemaphore } from 'washy-core/src/rules/semaphore';
 import {
   ApplianceSlotRail,
@@ -33,6 +37,7 @@ import { useReducedMotion } from '../../src/shared/hooks/useReducedMotion';
 import {
   createBatch,
   fetchBootstrap,
+  fetchCalendarBusy,
   updateBatchRemote,
   type WashyBatch,
 } from '../../src/shared/lib/api';
@@ -67,6 +72,7 @@ export default function DashboardScreen() {
   const [activeBatches, setActiveBatches] = useState<WashyBatch[]>([]);
   const [categoryByBatchId, setCategoryByBatchId] = useState<Record<string, string>>({});
   const [machineInUse, setMachineInUse] = useState(false);
+  const [calendarConflict, setCalendarConflict] = useState<CalendarConflictResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'warning' | 'error'; message: string } | null>(null);
@@ -115,8 +121,22 @@ export default function DashboardScreen() {
   const fetchState = useCallback(async () => {
     setErrorMessage(null);
     try {
-      const { batches: allRows, batchCategories: links, categories: allCats } =
-        await fetchBootstrap();
+      const [{ batches: allRows, batchCategories: links, categories: allCats, settings }, busyRes] =
+        await Promise.all([
+          fetchBootstrap(),
+          fetchCalendarBusy(8).catch(() => ({ ok: false, busy: [] })),
+        ]);
+
+      if (busyRes.ok && busyRes.busy.length > 0) {
+        const conflict = findCalendarConflict({
+          nowMs: Date.now(),
+          washerMins: settings?.defaultWasherMins ?? 30,
+          busyIntervals: busyRes.busy,
+        });
+        setCalendarConflict(conflict.hasConflict ? conflict : null);
+      } else {
+        setCalendarConflict(null);
+      }
 
       setAllBatchesList(allRows);
 
@@ -401,6 +421,13 @@ export default function DashboardScreen() {
         sunlightHoursRemaining={semaphore.sunlightHoursRemaining}
         rainLikely={rainLikely}
       />
+
+      {!loading && calendarConflict?.hasConflict && !machineInUse ? (
+        <InlineNotice
+          tone="warning"
+          message={`Tu calendario marca un compromiso de ${calendarConflict.conflictStartMs ? formatClockTime(calendarConflict.conflictStartMs) : 'pronto'} a ${calendarConflict.conflictEndMs ? formatClockTime(calendarConflict.conflictEndMs) : 'después'}, justo cuando terminaría la lavadora. Puedes agendarla o usar remojo.`}
+        />
+      ) : null}
 
       {loading ? (
         <View style={styles.loadingWrap}>
