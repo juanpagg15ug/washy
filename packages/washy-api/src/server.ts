@@ -223,6 +223,7 @@ export async function runReconciliationPass(input: {
       | 'NOTIFY_NEEDS_HANGING'
       | 'NOTIFY_SOAK_READY'
       | 'NOTIFY_DRYING_READY'
+      | 'NOTIFY_DRY_BOX_READY'
       | 'NOTIFY_SCHEDULED_REMINDER';
     title: string;
     body: string;
@@ -319,39 +320,50 @@ export async function runReconciliationPass(input: {
           ? metadata.naggingNotificationsSent
           : 0;
 
-      const nextMeta: Record<string, unknown> = {
-        ...metadata,
-        naggingNotificationsSent: prevSent + 1,
-        lastReconciliationAlertAt: nowMs,
-      };
-      await store.updateBatch({
-        batchId: batch.id,
-        status: batch.status,
-        metadata: nextMeta,
-      });
+      const actions =
+        decision.action === 'NOTIFY_NEEDS_HANGING'
+          ? decision.inWetBox
+            ? [{ action: 'mark_hanging', title: 'Ya colgué' }]
+            : [
+                { action: 'mark_hanging', title: 'Ya colgué' },
+                { action: 'rinse_15', title: 'Enjuague 15m' },
+              ]
+          : undefined;
 
-      const pushRes = await dispatchPushToUser(store, pushDispatcher, batch.ownerId ?? undefined, {
+      const pushRes = await dispatchPushToUser(store, pushDispatcher, targetUserId, {
         title: decision.nagging.title,
         body: decision.nagging.body,
         url: `/batch/${batch.id}`,
         tag: `washy-${batch.id}`,
         batchId: batch.id,
         requireInteraction: decision.nagging.severity === 'CRITICAL',
-        actions:
-          decision.action === 'NOTIFY_NEEDS_HANGING'
-            ? [
-                { action: 'mark_hanging', title: 'Ya colgué' },
-                { action: 'rinse_15', title: 'Enjuague 15m' },
-              ]
-            : undefined,
+        actions,
       });
+
+      // Solo avanzamos contador/cooldown cuando al menos 1 dispositivo recibió el push
+      // (evita "quemar" el único aviso de SOFT o de una tanda si el envío falló o no había suscripciones).
+      if (pushRes.sent > 0) {
+        await store.updateBatch({
+          batchId: batch.id,
+          status: batch.status,
+          metadata: {
+            ...metadata,
+            naggingNotificationsSent: prevSent + 1,
+            lastReconciliationAlertAt: nowMs,
+          },
+        });
+      } else if (pushDispatcher.isConfigured()) {
+        console.warn(
+          `[washy-api:push] No se entregó alerta (${decision.action}) para tanda ${batch.id} (user=${targetUserId}, failed=${pushRes.failed}, pruned=${pushRes.pruned}). Se reintentará.`
+        );
+      }
 
       await store.insertNotificationLog({
         batchId: batch.id,
         type: notifType,
         scheduledFor: new Date(nowMs),
         deliveredAt: pushRes.sent > 0 ? new Date(nowMs) : null,
-        status: pushRes.sent > 0 ? 'DELIVERED' : 'PENDING',
+        status: pushRes.sent > 0 ? 'DELIVERED' : pushRes.failed > 0 ? 'ERROR' : 'PENDING',
       });
 
       notifications.push({
@@ -365,25 +377,69 @@ export async function runReconciliationPass(input: {
     }
 
     if (decision.action === 'NOTIFY_DRYING_READY') {
-      await store.updateBatch({
-        batchId: batch.id,
-        status: batch.status,
-        metadata: { ...metadata, dryingAlertSentAt: nowMs },
-      });
-
-      const pushRes = await dispatchPushToUser(store, pushDispatcher, batch.ownerId ?? undefined, {
+      const pushRes = await dispatchPushToUser(store, pushDispatcher, targetUserId, {
         title: decision.title,
         body: decision.body,
         url: `/batch/${batch.id}`,
         tag: `washy-dry-${batch.id}`,
       });
 
+      if (pushRes.sent > 0) {
+        await store.updateBatch({
+          batchId: batch.id,
+          status: batch.status,
+          metadata: { ...metadata, dryingAlertSentAt: nowMs },
+        });
+      } else if (pushDispatcher.isConfigured()) {
+        console.warn(
+          `[washy-api:push] No se entregó alerta DRYING para tanda ${batch.id} (user=${targetUserId}). Se reintentará.`
+        );
+      }
+
       await store.insertNotificationLog({
         batchId: batch.id,
         type: 'REMINDER',
         scheduledFor: new Date(nowMs),
         deliveredAt: pushRes.sent > 0 ? new Date(nowMs) : null,
-        status: pushRes.sent > 0 ? 'DELIVERED' : 'PENDING',
+        status: pushRes.sent > 0 ? 'DELIVERED' : pushRes.failed > 0 ? 'ERROR' : 'PENDING',
+      });
+
+      notifications.push({
+        batchId: batch.id,
+        action: decision.action,
+        title: decision.title,
+        body: decision.body,
+        severity: 'INFO',
+      });
+      continue;
+    }
+
+    if (decision.action === 'NOTIFY_DRY_BOX_READY') {
+      const pushRes = await dispatchPushToUser(store, pushDispatcher, targetUserId, {
+        title: decision.title,
+        body: decision.body,
+        url: `/batch/${batch.id}`,
+        tag: `washy-drybox-${batch.id}`,
+      });
+
+      if (pushRes.sent > 0) {
+        await store.updateBatch({
+          batchId: batch.id,
+          status: batch.status,
+          metadata: { ...metadata, dryBoxAlertSentAt: nowMs },
+        });
+      } else if (pushDispatcher.isConfigured()) {
+        console.warn(
+          `[washy-api:push] No se entregó alerta DRY_BOX para tanda ${batch.id} (user=${targetUserId}). Se reintentará.`
+        );
+      }
+
+      await store.insertNotificationLog({
+        batchId: batch.id,
+        type: 'REMINDER',
+        scheduledFor: new Date(nowMs),
+        deliveredAt: pushRes.sent > 0 ? new Date(nowMs) : null,
+        status: pushRes.sent > 0 ? 'DELIVERED' : pushRes.failed > 0 ? 'ERROR' : 'PENDING',
       });
 
       notifications.push({
@@ -397,25 +453,31 @@ export async function runReconciliationPass(input: {
     }
 
     if (decision.action === 'NOTIFY_SCHEDULED_REMINDER') {
-      await store.updateBatch({
-        batchId: batch.id,
-        status: batch.status,
-        metadata: { ...metadata, scheduledReminderSentAt: nowMs },
-      });
-
-      const pushRes = await dispatchPushToUser(store, pushDispatcher, batch.ownerId ?? undefined, {
+      const pushRes = await dispatchPushToUser(store, pushDispatcher, targetUserId, {
         title: decision.title,
         body: decision.body,
         url: `/batch/${batch.id}`,
         tag: `washy-sched-${batch.id}`,
       });
 
+      if (pushRes.sent > 0) {
+        await store.updateBatch({
+          batchId: batch.id,
+          status: batch.status,
+          metadata: { ...metadata, scheduledReminderSentAt: nowMs },
+        });
+      } else if (pushDispatcher.isConfigured()) {
+        console.warn(
+          `[washy-api:push] No se entregó recordatorio agendado para tanda ${batch.id} (user=${targetUserId}). Se reintentará.`
+        );
+      }
+
       await store.insertNotificationLog({
         batchId: batch.id,
         type: 'REMINDER',
         scheduledFor: new Date(decision.scheduledAtMs),
         deliveredAt: pushRes.sent > 0 ? new Date(nowMs) : null,
-        status: pushRes.sent > 0 ? 'DELIVERED' : 'PENDING',
+        status: pushRes.sent > 0 ? 'DELIVERED' : pushRes.failed > 0 ? 'ERROR' : 'PENDING',
       });
 
       notifications.push({
