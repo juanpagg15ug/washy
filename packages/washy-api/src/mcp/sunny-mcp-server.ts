@@ -14,6 +14,7 @@ import { checkSemaphore } from 'washy-core/src/rules/semaphore';
 import { suggestWashWindows } from 'washy-core/src/rules/washWindows';
 import type { CalendarSyncClient } from '../calendar';
 import type { BatchRow, WashyStore } from '../store';
+import { fetchServerDryingEstimate, type ServerDryingEstimate } from '../weather';
 
 const MIN_API_KEY_LEN = 24;
 
@@ -104,6 +105,7 @@ export interface WashyMcpDeps {
   calendarClient: CalendarSyncClient;
   defaultUserId: string;
   syncBatchToCalendar: (userId: string, batch: BatchRow) => Promise<BatchRow>;
+  getWeather?: () => Promise<ServerDryingEstimate>;
 }
 
 function serializeBatchSummary(batch: BatchRow, allBatches: BatchRow[]) {
@@ -143,8 +145,9 @@ const WASHY_RITUAL_RULES_MARKDOWN = `# Washy OS — Reglas del Ritual (Grounding
 
 export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
   const { store, calendarClient, defaultUserId, syncBatchToCalendar } = deps;
+  const getWeather = deps.getWeather ?? (() => fetchServerDryingEstimate(process.env));
   const server = new McpServer(
-    { name: 'washy', version: '1.1.0' },
+    { name: 'washy', version: '1.2.0' },
     { instructions: WASHY_MCP_INSTRUCTIONS }
   );
 
@@ -203,12 +206,12 @@ export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
         })
         .map((b) => serializeBatchSummary(b, allBatches));
 
-      const semaphore = checkSemaphore(
-        now,
-        args.sunsetHour ?? 18,
-        args.dryingHours ?? 4,
-        args.rainLikely ?? false
-      );
+      const weather = await getWeather();
+      const sunsetHour = args.sunsetHour ?? weather.sunsetHour;
+      const dryingHours = args.dryingHours ?? weather.dryingHours;
+      const rainLikely = args.rainLikely ?? weather.rainLikely;
+
+      const semaphore = checkSemaphore(now, sunsetHour, dryingHours, rainLikely);
 
       let swapSuggestion: string | null = null;
       if (semaphore.color === 'RED' && waiting.length >= 2) {
@@ -249,8 +252,8 @@ export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
         nowMs,
         daysAhead: 2,
         washerMins: bootstrap.settings.defaultWasherMins ?? 30,
-        dryingHours: args.dryingHours ?? 4,
-        sunsetHour: args.sunsetHour ?? 18,
+        dryingHours,
+        sunsetHour,
         busyIntervals,
         maxResults: 3,
       });
@@ -264,8 +267,11 @@ export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
         ok: true,
         rescueNeeded: rescueCandidates.length > 0,
         rescueCandidates,
+        weather,
         semaphore,
         swapSuggestion,
+        sunsamaTag: calConn?.eventTag ?? null,
+        recommendedActiveMinutes: 15,
         calendarChecked,
         bestWindow: windowsBeforeDeadline[0] ?? windows[0] ?? null,
         deadlineMet: Number.isFinite(deadlineMs) ? windowsBeforeDeadline.length > 0 : null,
@@ -303,11 +309,12 @@ export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
           metadata: (b.metadata ?? null) as ReconcilableBatchMetadata | null,
         }))
       );
+      const weather = await getWeather();
       const semaphore = checkSemaphore(
         new Date(),
-        args.sunsetHour ?? 18,
-        args.dryingHours ?? 4,
-        args.rainLikely ?? false
+        args.sunsetHour ?? weather.sunsetHour,
+        args.dryingHours ?? weather.dryingHours,
+        args.rainLikely ?? weather.rainLikely
       );
 
       let calendarConflict: Record<string, unknown> | null = null;
@@ -349,7 +356,10 @@ export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
         washerBusy,
         waitingCount: waiting.length,
         activeBatches: active.map((b) => serializeBatchSummary(b, allBatches)),
+        weather,
         semaphore,
+        sunsamaTag: calConn?.eventTag ?? null,
+        recommendedActiveMinutes: 15,
         calendarConnected: Boolean(calConn && calConn.enabled),
         calendarConflict,
         settings: {
@@ -399,18 +409,22 @@ export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
         }
       }
 
+      const weather = await getWeather();
       const windows = suggestWashWindows({
         nowMs: now.getTime(),
         daysAhead,
         washerMins: args.washerMins ?? settings.defaultWasherMins ?? 30,
-        dryingHours: args.dryingHours ?? 4,
-        sunsetHour: args.sunsetHour ?? 18,
+        dryingHours: args.dryingHours ?? weather.dryingHours,
+        sunsetHour: args.sunsetHour ?? weather.sunsetHour,
         busyIntervals,
         maxResults: args.maxResults ?? 3,
       });
 
       return toToolResult({
         ok: true,
+        weather,
+        sunsamaTag: calConn?.eventTag ?? null,
+        recommendedActiveMinutes: 15,
         calendarChecked,
         windows,
       });
@@ -554,6 +568,53 @@ export function createWashyMcpServer(deps: WashyMcpDeps): McpServer {
       return toToolResult({
         ok: true,
         batch: serializeBatchSummary(synced, [...allBatches, synced]),
+      });
+    }
+  );
+
+  server.registerTool(
+    'reschedule_batch',
+    {
+      title: 'Reschedule Batch',
+      description:
+        '[Ask first] Reprograma una tanda en espera (BACKLOG) a una nueva fecha/hora ISO y actualiza su evento en Google Calendar sin duplicarlo.',
+      inputSchema: {
+        batchId: z.string().min(1),
+        scheduledAtIso: z.string().datetime(),
+        label: z.string().min(1).max(80).optional(),
+      },
+      annotations: ASK_FIRST_WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      const current = await store.getBatchById(args.batchId);
+      if (!current) {
+        return toToolResult({ ok: false, error: 'Tanda no encontrada.' }, true);
+      }
+      const meta: Record<string, unknown> = {
+        ...((current.metadata ?? {}) as Record<string, unknown>),
+        calendarScheduledAt: args.scheduledAtIso,
+        ...(args.label ? { label: args.label.trim() } : {}),
+      };
+      delete meta.scheduledReminderSentAt;
+
+      const updated = await store.updateBatch({
+        batchId: current.id,
+        status: current.status,
+        metadata: meta,
+      });
+      await store.insertBatchEvent({
+        batchId: current.id,
+        eventType: 'STATE_CHANGE',
+        fromStatus: current.status,
+        toStatus: current.status,
+        actorId: defaultUserId,
+        metadata: { source: 'sunny-mcp', action: 'RESCHEDULE', scheduledAtIso: args.scheduledAtIso },
+      });
+      const synced = await syncBatchToCalendar(defaultUserId, updated);
+      const allBatches = await store.listBatches();
+      return toToolResult({
+        ok: true,
+        batch: serializeBatchSummary(synced, allBatches),
       });
     }
   );

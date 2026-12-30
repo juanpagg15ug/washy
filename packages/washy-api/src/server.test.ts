@@ -945,6 +945,7 @@ describe('washy-api HTTP integration tests', () => {
       expect(toolNames).toContain('suggest_best_wash_windows');
       expect(toolNames).toContain('list_waiting_batches');
       expect(toolNames).toContain('schedule_batch');
+      expect(toolNames).toContain('reschedule_batch');
       expect(toolNames).toContain('update_batch_status');
 
       // schedule_batch + get_washy_status via MCP
