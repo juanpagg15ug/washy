@@ -1,5 +1,5 @@
 /* Washy Service Worker — Web Push (VAPID) + caché offline ligero del shell */
-const SHELL_CACHE = 'washy-shell-v1';
+const SHELL_CACHE = 'washy-shell-v2';
 const SHELL_ASSETS = ['/', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -93,30 +93,68 @@ self.addEventListener('push', (event) => {
       tag: payload.tag || 'washy-nudge',
       renotify: true,
       requireInteraction: Boolean(payload.requireInteraction),
-      data: { url: payload.url || '/' },
+      actions: Array.isArray(payload.actions) ? payload.actions.slice(0, 2) : undefined,
+      data: { url: payload.url || '/', batchId: payload.batchId || null },
     })
   );
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = new URL(
-    (event.notification.data && event.notification.data.url) || '/',
-    self.location.origin
-  ).toString();
+  const data = event.notification.data || {};
+  const batchId = data.batchId;
+  const action = event.action || '';
 
-  event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
-      for (const client of windowClients) {
-        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
-          client.navigate(targetUrl);
-          return client.focus();
-        }
+  const openTarget = async () => {
+    const targetUrl = new URL(data.url || '/', self.location.origin).toString();
+    const windowClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of windowClients) {
+      if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+        client.navigate(targetUrl);
+        return client.focus();
       }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
-      }
-      return undefined;
-    })
-  );
+    }
+    if (self.clients.openWindow) {
+      return self.clients.openWindow(targetUrl);
+    }
+    return undefined;
+  };
+
+  if (batchId && (action === 'mark_hanging' || action === 'rinse_15')) {
+    const body =
+      action === 'mark_hanging'
+        ? {
+            status: 'DRYING',
+            metadata: {
+              dryingStartedAt: Date.now(),
+              estimatedDryingMins: 240,
+              needsHangingAlert: false,
+            },
+            unsetMetadataKeys: ['machineFinishedAt', 'expectedMachineFinishAt', 'lastReconciliationAlertAt'],
+          }
+        : {
+            status: 'WASHING',
+            metadata: {
+              washStartedAt: Date.now(),
+              expectedMachineFinishAt: Date.now() + 15 * 60 * 1000,
+              needsHangingAlert: false,
+              lastAction: 'RINSE_15',
+            },
+            unsetMetadataKeys: ['machineFinishedAt', 'lastReconciliationAlertAt'],
+          };
+
+    event.waitUntil(
+      fetch(`/api/batches/${encodeURIComponent(batchId)}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+        .then((res) => (res.ok ? undefined : openTarget()))
+        .catch(() => openTarget())
+    );
+    return;
+  }
+
+  event.waitUntil(openTarget());
 });

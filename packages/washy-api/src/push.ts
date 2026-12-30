@@ -20,12 +20,19 @@ export interface PushSubscriptionRecord {
   lastUsedAt?: Date | string | null;
 }
 
+export interface PushAction {
+  action: string;
+  title: string;
+}
+
 export interface PushPayload {
   title: string;
   body: string;
   url: string;
   tag?: string;
   requireInteraction?: boolean;
+  actions?: PushAction[];
+  batchId?: string;
 }
 
 export interface PushSendResult {

@@ -335,7 +335,15 @@ export async function runReconciliationPass(input: {
         body: decision.nagging.body,
         url: `/batch/${batch.id}`,
         tag: `washy-${batch.id}`,
+        batchId: batch.id,
         requireInteraction: decision.nagging.severity === 'CRITICAL',
+        actions:
+          decision.action === 'NOTIFY_NEEDS_HANGING'
+            ? [
+                { action: 'mark_hanging', title: 'Ya colgué' },
+                { action: 'rinse_15', title: 'Enjuague 15m' },
+              ]
+            : undefined,
       });
 
       await store.insertNotificationLog({
