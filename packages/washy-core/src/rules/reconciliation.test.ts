@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   countActiveWip,
   evaluateBatchReconciliation,
+  getBatchPhysicalLocation,
+  isClotheslineOccupied,
   isWasherOccupied,
 } from './reconciliation';
 
@@ -351,5 +353,136 @@ describe('Reconciliation Engine (Washy Core)', () => {
     if (washingFallback.action === 'NOTIFY_NEEDS_HANGING') {
       expect(washingFallback.elapsedMins).toBe(10);
     }
+  });
+
+  it('libera la lavadora cuando la ropa húmeda sale del tambor a una caja de transporte (TRANSPORT_BOX_WET)', () => {
+    expect(
+      isWasherOccupied([
+        { status: 'WASHING', metadata: { location: 'TRANSPORT_BOX_WET' } },
+      ])
+    ).toBe(false);
+    expect(
+      isWasherOccupied([
+        { status: 'WASHING', metadata: { location: 'WASHER' } },
+      ])
+    ).toBe(true);
+    expect(
+      isWasherOccupied([
+        { status: 'SOAKING', metadata: { location: 'BUCKET' } },
+      ])
+    ).toBe(false);
+  });
+
+  it('libera el tendedero cuando la ropa seca está en caja de transporte, cuarto o cubeta', () => {
+    expect(isClotheslineOccupied([{ status: 'DRYING', metadata: null }])).toBe(true);
+    expect(isClotheslineOccupied([{ status: 'DRYING', metadata: { location: 'CLOTHESLINE' } }])).toBe(true);
+    expect(isClotheslineOccupied([{ status: 'DRYING', metadata: { location: 'TRANSPORT_BOX_DRY' } }])).toBe(false);
+    expect(isClotheslineOccupied([{ status: 'READY_TO_FOLD', metadata: null }])).toBe(false);
+    expect(isClotheslineOccupied([{ status: 'SOAKING', metadata: { soakingLocation: 'BUCKET' } }])).toBe(false);
+  });
+
+  it('resuelve la ubicación física por defecto con compatibilidad hacia atrás', () => {
+    expect(getBatchPhysicalLocation({ status: 'BACKLOG', metadata: null })).toBe('ROOM_DIRTY');
+    expect(getBatchPhysicalLocation({ status: 'SOAKING', metadata: { soakingLocation: 'BUCKET' } })).toBe('BUCKET');
+    expect(getBatchPhysicalLocation({ status: 'SOAKING', metadata: { soakingLocation: 'WASHER' } })).toBe('WASHER');
+    expect(getBatchPhysicalLocation({ status: 'WASHING', metadata: null })).toBe('WASHER');
+    expect(getBatchPhysicalLocation({ status: 'WASHING', metadata: { location: 'TRANSPORT_BOX_WET' } })).toBe('TRANSPORT_BOX_WET');
+    expect(getBatchPhysicalLocation({ status: 'DRYING', metadata: null })).toBe('CLOTHESLINE');
+    expect(getBatchPhysicalLocation({ status: 'DRYING', metadata: { location: 'TRANSPORT_BOX_DRY' } })).toBe('TRANSPORT_BOX_DRY');
+    expect(getBatchPhysicalLocation({ status: 'READY_TO_FOLD', metadata: null })).toBe('ROOM_BUFFER');
+    expect(getBatchPhysicalLocation({ status: 'DONE', metadata: null })).toBe('CLOSET');
+  });
+
+  it('mantiene alerta de humedad si WASHING ya salió del tambor a TRANSPORT_BOX_WET con copy honesto', () => {
+    const nowMs = Date.now();
+    const result = evaluateBatchReconciliation({
+      batch: {
+        id: 'b-wet-box',
+        status: 'WASHING',
+        createdAt: new Date(nowMs - 2 * 60 * MIN),
+        metadata: {
+          location: 'TRANSPORT_BOX_WET',
+          removedFromWasherAt: nowMs - 25 * MIN,
+          expectedMachineFinishAt: nowMs + 10 * MIN,
+          naggingNotificationsSent: 0,
+        },
+      },
+      nowMs,
+      durationMins: 30,
+      naggingProfile: 'MEDIUM',
+      autoDoneDaysThreshold: 3,
+    });
+    expect(result.action).toBe('NOTIFY_NEEDS_HANGING');
+    expect(result.nextStatus).toBeNull();
+    if (result.action === 'NOTIFY_NEEDS_HANGING') {
+      expect(result.elapsedMins).toBe(25);
+      expect(result.inWetBox).toBe(true);
+      expect(result.nagging.title.toLowerCase()).toContain('caja');
+      expect(result.nagging.body.toLowerCase()).not.toContain('tambor');
+    }
+  });
+
+  it('emite un solo recordatorio suave cuando DRYING está en TRANSPORT_BOX_DRY por >= 30 min aunque ya hubiera alertado en tendedero', () => {
+    const nowMs = Date.now();
+    const early = evaluateBatchReconciliation({
+      batch: {
+        id: 'b-dry-box-early',
+        status: 'DRYING',
+        createdAt: new Date(nowMs - 5 * 60 * MIN),
+        metadata: {
+          location: 'TRANSPORT_BOX_DRY',
+          unloadedFromLineAt: nowMs - 10 * MIN,
+          dryingAlertSentAt: nowMs - 2 * 60 * MIN,
+        },
+      },
+      nowMs,
+      durationMins: 30,
+      naggingProfile: 'MEDIUM',
+      autoDoneDaysThreshold: 3,
+    });
+    expect(early).toEqual({ action: 'NONE', nextStatus: null });
+
+    const due = evaluateBatchReconciliation({
+      batch: {
+        id: 'b-dry-box-due',
+        status: 'DRYING',
+        createdAt: new Date(nowMs - 5 * 60 * MIN),
+        metadata: {
+          batchNumber: 'T-009',
+          label: 'Playeras',
+          location: 'TRANSPORT_BOX_DRY',
+          unloadedFromLineAt: nowMs - 35 * MIN,
+          dryingAlertSentAt: nowMs - 2 * 60 * MIN,
+        },
+      },
+      nowMs,
+      durationMins: 30,
+      naggingProfile: 'MEDIUM',
+      autoDoneDaysThreshold: 3,
+    });
+    expect(due.action).toBe('NOTIFY_DRY_BOX_READY');
+    expect(due.nextStatus).toBeNull();
+    if (due.action === 'NOTIFY_DRY_BOX_READY') {
+      expect(due.title.toLowerCase()).toContain('caja');
+      expect(due.body).toContain('T-009 · Playeras');
+    }
+
+    const alreadySent = evaluateBatchReconciliation({
+      batch: {
+        id: 'b-dry-box-sent',
+        status: 'DRYING',
+        createdAt: new Date(nowMs - 5 * 60 * MIN),
+        metadata: {
+          location: 'TRANSPORT_BOX_DRY',
+          unloadedFromLineAt: nowMs - 60 * MIN,
+          dryBoxAlertSentAt: nowMs - 5 * MIN,
+        },
+      },
+      nowMs,
+      durationMins: 30,
+      naggingProfile: 'HARD',
+      autoDoneDaysThreshold: 3,
+    });
+    expect(alreadySent).toEqual({ action: 'NONE', nextStatus: null });
   });
 });

@@ -8,6 +8,16 @@ export type DbBatchStatus =
   | 'READY_TO_FOLD'
   | 'DONE';
 
+export type BatchLocation =
+  | 'ROOM_DIRTY'
+  | 'WASHER'
+  | 'BUCKET'
+  | 'TRANSPORT_BOX_WET'
+  | 'CLOTHESLINE'
+  | 'TRANSPORT_BOX_DRY'
+  | 'ROOM_BUFFER'
+  | 'CLOSET';
+
 export const ACTIVE_WIP_STATUSES: readonly DbBatchStatus[] = [
   'SOAKING',
   'WASHING',
@@ -16,15 +26,19 @@ export const ACTIVE_WIP_STATUSES: readonly DbBatchStatus[] = [
 ];
 
 export interface ReconcilableBatchMetadata {
+  location?: BatchLocation;
   washStartedAt?: number;
   expectedMachineFinishAt?: number;
   machineFinishedAt?: number;
+  removedFromWasherAt?: number;
   expectedSoakFinishAt?: number;
   soakingLocation?: 'WASHER' | 'BUCKET';
   dryingStartedAt?: number;
   dryingFinishedAt?: number;
+  unloadedFromLineAt?: number;
   estimatedDryingMins?: number;
   dryingAlertSentAt?: number;
+  dryBoxAlertSentAt?: number;
   calendarScheduledAt?: string | null;
   scheduledReminderSentAt?: number;
   naggingNotificationsSent?: number;
@@ -59,6 +73,7 @@ export type ReconciliationAction =
       nextStatus: null;
       machineFinishedAt: number;
       elapsedMins: number;
+      inWetBox: boolean;
       nagging: NaggingDecision;
     }
   | {
@@ -69,6 +84,12 @@ export type ReconciliationAction =
     }
   | {
       action: 'NOTIFY_DRYING_READY';
+      nextStatus: null;
+      title: string;
+      body: string;
+    }
+  | {
+      action: 'NOTIFY_DRY_BOX_READY';
       nextStatus: null;
       title: string;
       body: string;
@@ -97,18 +118,63 @@ export function countActiveWip(batches: ReadonlyArray<Pick<ReconcilableBatch, 's
 }
 
 /**
+ * Resuelve la ubicación física real de una tanda con compatibilidad hacia atrás
+ * para registros que aún no tengan metadata.location.
+ */
+export function getBatchPhysicalLocation(
+  batch: Pick<ReconcilableBatch, 'status' | 'metadata'>
+): BatchLocation {
+  const explicit = batch.metadata?.location;
+  if (explicit) return explicit;
+
+  switch (batch.status) {
+    case 'BACKLOG':
+      return 'ROOM_DIRTY';
+    case 'SOAKING':
+      return batch.metadata?.soakingLocation === 'BUCKET' ? 'BUCKET' : 'WASHER';
+    case 'WASHING':
+      return 'WASHER';
+    case 'DRYING':
+      return 'CLOTHESLINE';
+    case 'READY_TO_FOLD':
+      return 'ROOM_BUFFER';
+    case 'DONE':
+      return 'CLOSET';
+    default:
+      return 'ROOM_DIRTY';
+  }
+}
+
+/**
  * Determina si la lavadora física está ocupada.
- * - WASHING siempre ocupa lavadora.
+ * - WASHING ocupa lavadora SOLO si sigue en el tambor (no si ya salió a 'TRANSPORT_BOX_WET').
  * - SOAKING ocupa lavadora SOLO si no está en cubeta ('BUCKET').
  */
 export function isWasherOccupied(
   batches: ReadonlyArray<Pick<ReconcilableBatch, 'status' | 'metadata'>>
 ): boolean {
   return batches.some((b) => {
-    if (b.status === 'WASHING') return true;
-    if (b.status === 'SOAKING') return b.metadata?.soakingLocation !== 'BUCKET';
+    if (b.status === 'WASHING') {
+      return getBatchPhysicalLocation(b) !== 'TRANSPORT_BOX_WET';
+    }
+    if (b.status === 'SOAKING') {
+      return b.metadata?.soakingLocation !== 'BUCKET' && b.metadata?.location !== 'BUCKET';
+    }
     return false;
   });
+}
+
+/**
+ * Determina si el tendedero físico está ocupado.
+ * - Solo DRYING que sigue en 'CLOTHESLINE' ocupa el tendedero.
+ * - 'TRANSPORT_BOX_DRY', 'READY_TO_FOLD' y 'SOAKING' en cubeta lo dejan libre.
+ */
+export function isClotheslineOccupied(
+  batches: ReadonlyArray<Pick<ReconcilableBatch, 'status' | 'metadata'>>
+): boolean {
+  return batches.some(
+    (b) => b.status === 'DRYING' && getBatchPhysicalLocation(b) === 'CLOTHESLINE'
+  );
 }
 
 function toTimestampMs(value: Date | string | number | undefined | null): number | null {
@@ -157,7 +223,11 @@ export function evaluateBatchReconciliation(
   const meta = batch.metadata ?? {};
 
   if (batch.status === 'WASHING') {
-    const recordedFinish = meta.machineFinishedAt ?? meta.expectedMachineFinishAt;
+    const location = getBatchPhysicalLocation(batch);
+    const recordedFinish =
+      location === 'TRANSPORT_BOX_WET'
+        ? (meta.removedFromWasherAt ?? meta.machineFinishedAt ?? meta.expectedMachineFinishAt)
+        : (meta.machineFinishedAt ?? meta.expectedMachineFinishAt);
     let expectedFinishMs =
       typeof recordedFinish === 'number' && Number.isFinite(recordedFinish)
         ? recordedFinish
@@ -177,16 +247,28 @@ export function evaluateBatchReconciliation(
     }
 
     const elapsedMins = Math.max(0, Math.round((nowMs - expectedFinishMs) / MS_PER_MINUTE));
+    const inWetBox = location === 'TRANSPORT_BOX_WET';
     const notificationsSent =
       typeof meta.naggingNotificationsSent === 'number' ? meta.naggingNotificationsSent : 0;
     const rawNagging = getNaggingDecision(naggingProfile, elapsedMins, notificationsSent);
-    const nagging = applyCooldown(rawNagging, nowMs, notificationsSent, meta.lastReconciliationAlertAt);
+    const localizedNagging: NaggingDecision = inWetBox
+      ? {
+          ...rawNagging,
+          title:
+            rawNagging.severity === 'CRITICAL'
+              ? 'Ropa húmeda en la caja'
+              : 'Ropa esperando en la caja',
+          body: `${formatBatchDisplayName(meta)} ya liberó la lavadora, pero sigue húmeda en la caja. Cuélgala pronto para evitar olor a humedad.`,
+        }
+      : rawNagging;
+    const nagging = applyCooldown(localizedNagging, nowMs, notificationsSent, meta.lastReconciliationAlertAt);
 
     return {
       action: 'NOTIFY_NEEDS_HANGING',
       nextStatus: null,
       machineFinishedAt: expectedFinishMs,
       elapsedMins,
+      inWetBox,
       nagging,
     };
   }
@@ -216,6 +298,27 @@ export function evaluateBatchReconciliation(
   }
 
   if (batch.status === 'DRYING') {
+    const location = getBatchPhysicalLocation(batch);
+    if (location === 'TRANSPORT_BOX_DRY') {
+      if (typeof meta.dryBoxAlertSentAt === 'number' && Number.isFinite(meta.dryBoxAlertSentAt)) {
+        return { action: 'NONE', nextStatus: null };
+      }
+      const unloadedMs =
+        typeof meta.unloadedFromLineAt === 'number' && Number.isFinite(meta.unloadedFromLineAt)
+          ? meta.unloadedFromLineAt
+          : null;
+      if (unloadedMs === null || nowMs - unloadedMs < 30 * MS_PER_MINUTE) {
+        return { action: 'NONE', nextStatus: null };
+      }
+      const name = formatBatchDisplayName(meta);
+      return {
+        action: 'NOTIFY_DRY_BOX_READY',
+        nextStatus: null,
+        title: 'Caja seca lista para subir',
+        body: `${name} sigue en la caja de transporte (el tendedero ya está libre). Cuando puedas, súbela al cuarto.`,
+      };
+    }
+
     if (typeof meta.dryingAlertSentAt === 'number' && Number.isFinite(meta.dryingAlertSentAt)) {
       return { action: 'NONE', nextStatus: null };
     }
