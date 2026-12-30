@@ -27,7 +27,7 @@ tags:
 
 ## Sección A · En Proceso (`state: in_progress`)
 
-_Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + Google OAuth), `BL-QA-002` y **`BL-NUDGE-001`** (`web-push` VAPID + PWA instalable + gestor multi-dispositivo **Tus dispositivos** estilo Google Devices / Encontrar mi dispositivo + cooldown determinista + ticker 60 s) ya están completados. Siguiente prioridad sugerida: **`BL-NUDGE-002`** (canal de respaldo Telegram/`ntfy`) o **`BL-PWA-001`** (`Open-Meteo` ampliado + caché offline)._
+_Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + Google OAuth), `BL-QA-002`, **`BL-NUDGE-001`** (**Tus dispositivos** estilo Google Devices) y el MVP de **`BL-CTX-001`** (**Google Calendar** crear/actualizar/borrar eventos al agendar) ya están completados. Siguiente prioridad: **`BL-CTX-002`** (lectura de juntas / bloqueo del semáforo) o **`BL-NUDGE-002`** (canal de respaldo Telegram/`ntfy`)._
 
 ---
 
@@ -56,16 +56,14 @@ _Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + G
 
 ### Ventana Febrero–Marzo 2027 (Integraciones Ecosistema y Portabilidad Nativa)
 
-#### `BL-CTX-001` — Motor predictivo y sincronización bidireccional con Google Calendar
-- **Estado:** `PENDIENTE`
-- **Ventana objetivo:** `2027-02-01 .. 2027-02-28`
+#### `BL-CTX-001` — Google Calendar: lectura de juntas, bloqueo de semáforo y eventos zombie (Fase 2)
+- **Estado:** `PENDIENTE` (MVP de escritura/sincronización ya entregado en `2026-12-29`)
+- **Ventana objetivo:** `2027-01-10 .. 2027-02-10`
 - **Dependencias:** `BL-NUDGE-001` (infraestructura PostgreSQL + Google OAuth `washy-os-app` ya activa)
 - **Módulos:** `packages/washy-core/src/db/schema.ts`, `packages/washy-api/src/`, `packages/washy-ui/app/(tabs)/index.tsx`, `packages/washy-ui/app/settings.tsx`
 - **Criterios de aceptación:**
-  - Integración directa vía **REST API de Google Calendar con `fetch()`** reutilizando el proyecto OAuth `washy-os-app` (cero librerías pesadas).
-  - Bloqueo proactivo del semáforo cuando una tanda terminaría durante una junta (mismo patrón que `CoordinaSalud`).
-  - Creación/actualización de eventos de tanda y limpieza automática de eventos *zombie* al disparar `AUTO_DONE_CHAIR_BUFFER`.
-  - Indicador *quiet* de salud de sincronización (`last_synced_at`, `last_error`, expiración de token) en `settings.tsx` con aviso en lenguaje claro.
+  - Bloqueo proactivo del semáforo cuando una tanda terminaría durante una junta (mismo patrón que `CoordinaSalud`, usando `freebusy` / lectura de eventos).
+  - Limpieza automática de eventos *zombie* al disparar `AUTO_DONE_CHAIR_BUFFER`.
   - Alimentación manual/webhook (`activityLogs`, Health Connect / Samsung Routines) para ajustar `priorityScore` sin saturar la pantalla principal.
 
 #### `BL-MCP-001` — Servidor Sunny MCP (`/api/mcp`) para Washy

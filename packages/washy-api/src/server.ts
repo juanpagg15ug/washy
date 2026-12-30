@@ -31,6 +31,12 @@ import {
   type SessionPayload,
 } from './auth';
 import {
+  createGoogleCalendarClient,
+  createNoopCalendarClient,
+  GOOGLE_CALENDAR_SCOPE,
+  type CalendarSyncClient,
+} from './calendar';
+import {
   createNoopPushDispatcher,
   createWebPushDispatcher,
   loadVapidConfig,
@@ -88,6 +94,7 @@ export interface WashyHandlerDeps {
   store: WashyStore;
   staticDir: string;
   pushDispatcher?: PushDispatcher;
+  calendarClient?: CalendarSyncClient;
   port?: number;
 }
 
@@ -404,9 +411,107 @@ export async function runReconciliationPass(input: {
   };
 }
 
+function hasCalendarScope(scope: string | null | undefined): boolean {
+  if (!scope) return false;
+  return scope.split(/\s+/).some((s) => s === GOOGLE_CALENDAR_SCOPE);
+}
+
+async function syncBatchWithCalendar(input: {
+  store: WashyStore;
+  calendarClient: CalendarSyncClient;
+  authConfig: AuthConfig;
+  userId: string;
+  batch: BatchRow;
+}): Promise<{ synced: boolean; action: 'UPSERTED' | 'DELETED' | 'SKIPPED'; error?: string; updatedBatch?: BatchRow }> {
+  const { store, calendarClient, authConfig, userId, batch } = input;
+  const conn = await store.getGoogleCalendarConnection(userId);
+  if (!conn || !conn.enabled || !hasCalendarScope(conn.scope)) {
+    return { synced: false, action: 'SKIPPED' };
+  }
+
+  const meta =
+    batch.metadata && typeof batch.metadata === 'object'
+      ? ({ ...(batch.metadata as Record<string, unknown>) })
+      : {};
+  const scheduledAtIso =
+    typeof meta.calendarScheduledAt === 'string' && meta.calendarScheduledAt.trim().length > 0
+      ? meta.calendarScheduledAt.trim()
+      : null;
+  const existingEventId =
+    typeof meta.googleEventId === 'string' && meta.googleEventId.trim().length > 0
+      ? meta.googleEventId.trim()
+      : null;
+
+  try {
+    if (batch.status === 'BACKLOG' && scheduledAtIso) {
+      const settings = await store.getEffectiveSettings(userId);
+      const res = await calendarClient.upsertBatchEvent(conn, {
+        batchId: batch.id,
+        batchNumber: typeof meta.batchNumber === 'string' ? meta.batchNumber : null,
+        label: typeof meta.label === 'string' ? meta.label : null,
+        scheduledAtIso,
+        durationMins: Math.max(30, settings.defaultWasherMins ?? 60),
+        existingEventId,
+        appOrigin: authConfig.appOrigin,
+      });
+
+      const nextMeta: Record<string, unknown> = { ...meta, googleEventId: res.eventId };
+      const updatedBatch = await store.updateBatch({
+        batchId: batch.id,
+        status: batch.status,
+        metadata: nextMeta,
+      });
+      await store.updateGoogleCalendarSyncState({
+        userId,
+        accessToken: res.updatedToken?.accessToken,
+        expiresAt: res.updatedToken?.expiresAt,
+        lastSyncedAt: new Date(),
+        lastError: null,
+      });
+      return { synced: true, action: 'UPSERTED', updatedBatch };
+    }
+
+    if (existingEventId && (batch.status === 'DONE' || !scheduledAtIso)) {
+      const res = await calendarClient.deleteBatchEvent(conn, existingEventId);
+      const nextMeta: Record<string, unknown> = { ...meta };
+      delete nextMeta.googleEventId;
+      const updatedBatch = await store.updateBatch({
+        batchId: batch.id,
+        status: batch.status,
+        metadata: nextMeta,
+      });
+      await store.updateGoogleCalendarSyncState({
+        userId,
+        accessToken: res.updatedToken?.accessToken,
+        expiresAt: res.updatedToken?.expiresAt,
+        lastSyncedAt: new Date(),
+        lastError: null,
+      });
+      return { synced: true, action: 'DELETED', updatedBatch };
+    }
+
+    return { synced: false, action: 'SKIPPED' };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : 'No pudimos sincronizar la tanda con Google Calendar.';
+    await store.updateGoogleCalendarSyncState({
+      userId,
+      lastError: message,
+    });
+    return { synced: false, action: 'SKIPPED', error: message };
+  }
+}
+
 export function createWashyRequestHandler(deps: WashyHandlerDeps) {
   const { authConfig, store, staticDir } = deps;
   const pushDispatcher = deps.pushDispatcher ?? createNoopPushDispatcher();
+  const calendarClient =
+    deps.calendarClient ??
+    (authConfig.googleConfigured
+      ? createGoogleCalendarClient(authConfig)
+      : createNoopCalendarClient());
   const fallbackPort = deps.port ?? 8081;
   const useSecureCookie = authConfig.isProduction || authConfig.appOrigin.startsWith('https://');
   const resolvedStaticDir = path.resolve(staticDir);
@@ -624,6 +729,51 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
 
       if (!code || !state || !savedState || savedState.state !== state) {
         redirect(res, '/?authError=invalid_state', [clearStateCookie]);
+        return;
+      }
+
+      if (savedState.purpose === 'calendar') {
+        const sessionUser = resolveRequestUser(req);
+        try {
+          const info = await exchangeGoogleCode(authConfig, code, savedState.codeVerifier);
+          if (!info.email_verified || !isEmailAllowed(info.email, authConfig.allowedEmails)) {
+            redirect(res, '/settings?calendar=unauthorized', [clearStateCookie]);
+            return;
+          }
+          const normalizedEmail = info.email.trim().toLowerCase();
+          const targetUserId =
+            sessionUser?.id ??
+            savedState.userId ??
+            (await store.upsertGoogleUser({
+              sub: info.sub,
+              email: normalizedEmail,
+              name: info.name,
+            })).userId;
+
+          const expiresAt = info.tokens?.expiresIn
+            ? new Date(Date.now() + info.tokens.expiresIn * 1000)
+            : null;
+          const grantedScope = info.tokens?.scope ?? '';
+          if (!hasCalendarScope(grantedScope)) {
+            redirect(res, '/settings?calendar=missing_scope', [clearStateCookie]);
+            return;
+          }
+
+          await store.upsertGoogleCalendarConnection({
+            userId: targetUserId,
+            userName: info.name,
+            userEmail: normalizedEmail,
+            refreshToken: info.tokens?.refreshToken,
+            accessToken: info.tokens?.accessToken ?? null,
+            expiresAt,
+            scope: grantedScope,
+            enabled: true,
+          });
+          redirect(res, '/settings?calendar=connected', [clearStateCookie]);
+        } catch (err) {
+          console.error('[washy-api:calendar-oauth]', err instanceof Error ? err.message : err);
+          redirect(res, '/settings?calendar=error', [clearStateCookie]);
+        }
         return;
       }
 
@@ -856,6 +1006,145 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
         }
       }
 
+      // ---- Google Calendar MVP ----
+      if (method === 'GET' && pathname === '/api/calendar/connect') {
+        if (!authConfig.googleConfigured) {
+          sendJson(res, 503, { error: 'GOOGLE_OAUTH_NOT_CONFIGURED' });
+          return;
+        }
+        const state = crypto.randomBytes(24).toString('base64url');
+        const { codeVerifier, codeChallenge } = createPkcePair();
+        const stateToken = signPayload(
+          {
+            state,
+            codeVerifier,
+            purpose: 'calendar',
+            userId: user.id,
+            exp: Date.now() + OAUTH_STATE_MAX_AGE_SECS * 1000,
+          } satisfies OAuthStatePayload,
+          authConfig.sessionSecret
+        );
+        const stateCookie = buildSetCookie(OAUTH_STATE_COOKIE_NAME, stateToken, {
+          maxAge: OAUTH_STATE_MAX_AGE_SECS,
+          secure: useSecureCookie,
+        });
+        redirect(
+          res,
+          buildGoogleAuthUrl(authConfig, state, codeChallenge, {
+            extraScopes: [GOOGLE_CALENDAR_SCOPE],
+            accessTypeOffline: true,
+            forceConsent: true,
+          }),
+          [stateCookie]
+        );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/calendar/status') {
+        const [conn, batches] = await Promise.all([
+          store.getGoogleCalendarConnection(user.id),
+          store.listBatches(),
+        ]);
+        const upcomingSyncedCount = batches.filter((b) => {
+          const meta = (b.metadata ?? {}) as Record<string, unknown>;
+          return (
+            b.status === 'BACKLOG' &&
+            typeof meta.calendarScheduledAt === 'string' &&
+            typeof meta.googleEventId === 'string'
+          );
+        }).length;
+        sendJson(res, 200, {
+          oauthConfigured: authConfig.googleConfigured,
+          connected: Boolean(conn),
+          enabled: conn ? conn.enabled : false,
+          hasCalendarScope: hasCalendarScope(conn?.scope),
+          lastSyncedAt: conn?.lastSyncedAt ? conn.lastSyncedAt.toISOString() : null,
+          lastError: conn?.lastError ?? null,
+          upcomingSyncedCount,
+        });
+        return;
+      }
+
+      if (method === 'PATCH' && pathname === '/api/calendar/status') {
+        let body: { enabled?: boolean };
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'INVALID_JSON' });
+          return;
+        }
+        if (typeof body.enabled !== 'boolean') {
+          sendJson(res, 400, { error: 'INVALID_INPUT' });
+          return;
+        }
+        const updated = await store.updateGoogleCalendarSyncState({
+          userId: user.id,
+          enabled: body.enabled,
+          lastError: body.enabled ? null : undefined,
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: 'NOT_CONNECTED' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, enabled: updated.enabled });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/calendar/sync') {
+        const conn = await store.getGoogleCalendarConnection(user.id);
+        if (!conn) {
+          sendJson(res, 400, { error: 'NOT_CONNECTED' });
+          return;
+        }
+        if (!conn.enabled) {
+          sendJson(res, 400, { error: 'CALENDAR_PAUSED' });
+          return;
+        }
+        if (!hasCalendarScope(conn.scope)) {
+          sendJson(res, 400, { error: 'MISSING_CALENDAR_SCOPE' });
+          return;
+        }
+        const batches = await store.listBatches();
+        let syncedCount = 0;
+        let failedCount = 0;
+        let lastError: string | null = null;
+        for (const batch of batches) {
+          const meta = (batch.metadata ?? {}) as Record<string, unknown>;
+          const shouldSync =
+            (batch.status === 'BACKLOG' && typeof meta.calendarScheduledAt === 'string') ||
+            (typeof meta.googleEventId === 'string' &&
+              (batch.status === 'DONE' || typeof meta.calendarScheduledAt !== 'string'));
+          if (!shouldSync) continue;
+          const resSync = await syncBatchWithCalendar({
+            store,
+            calendarClient,
+            authConfig,
+            userId: user.id,
+            batch,
+          });
+          if (resSync.synced) syncedCount += 1;
+          else if (resSync.error) {
+            failedCount += 1;
+            lastError = resSync.error;
+          }
+        }
+        if (syncedCount === 0 && failedCount === 0) {
+          await store.updateGoogleCalendarSyncState({
+            userId: user.id,
+            lastSyncedAt: new Date(),
+            lastError: null,
+          });
+        }
+        sendJson(res, 200, { ok: failedCount === 0, syncedCount, failedCount, lastError });
+        return;
+      }
+
+      if (method === 'DELETE' && pathname === '/api/calendar/connection') {
+        await store.deleteGoogleCalendarConnection(user.id);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       // ---- Dominio principal ----
       if (method === 'GET' && pathname === '/api/bootstrap') {
         const data = await store.getBootstrapData(user.id);
@@ -936,7 +1225,14 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
           actorId: user.id,
         });
 
-        sendJson(res, 201, { batch: inserted });
+        const calSync = await syncBatchWithCalendar({
+          store,
+          calendarClient,
+          authConfig,
+          userId: user.id,
+          batch: inserted,
+        });
+        sendJson(res, 201, { batch: calSync.updatedBatch ?? inserted });
         return;
       }
 
@@ -1033,7 +1329,14 @@ export function createWashyRequestHandler(deps: WashyHandlerDeps) {
             });
           }
 
-          sendJson(res, 200, { batch: updated });
+          const calSync = await syncBatchWithCalendar({
+            store,
+            calendarClient,
+            authConfig,
+            userId: user.id,
+            batch: updated,
+          });
+          sendJson(res, 200, { batch: calSync.updatedBatch ?? updated });
           return;
         }
       }

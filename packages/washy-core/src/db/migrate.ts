@@ -110,6 +110,19 @@ export async function runMigrations(pool: Pool): Promise<void> {
 
     ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS device_label TEXT;
     ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE;
+
+    CREATE TABLE IF NOT EXISTS google_calendar_connections (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      refresh_token TEXT NOT NULL,
+      access_token TEXT,
+      expires_at TIMESTAMPTZ,
+      scope TEXT,
+      calendar_id TEXT NOT NULL DEFAULT 'primary',
+      enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      last_synced_at TIMESTAMPTZ,
+      last_error TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `);
 }
 

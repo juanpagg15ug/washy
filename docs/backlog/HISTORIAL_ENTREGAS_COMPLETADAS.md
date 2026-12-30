@@ -20,6 +20,20 @@ tags:
 
 ---
 
+## 2026-12-29 · Google Calendar MVP (`BL-CTX-001` — Escritura y Sincronización)
+
+- **Esquema (`packages/washy-core/`):**
+  - Tabla aditiva `google_calendar_connections` en `schema.ts` y `migrate.ts` (`refresh_token` estrictamente server-side en PostgreSQL privado, `access_token`, `expires_at`, `scope`, `enabled`, `last_synced_at`, `last_error`).
+- **API REST nativa con `fetch()` (`packages/washy-api/`):**
+  - Creado `src/calendar.ts` (cero librerías extra) con renovación automática de `access_token`, `upsertBatchEvent` (`POST`/`PATCH` con fallback ante `404`/`410`) y `deleteBatchEvent`.
+  - Autorización incremental en `auth.ts` (`purpose: 'calendar'`, scope `https://www.googleapis.com/auth/calendar.events`, `access_type: 'offline'`, `prompt: 'consent'`).
+  - Endpoints protegidos: `GET /api/calendar/connect`, `GET/PATCH /api/calendar/status` (sin filtrar tokens), `POST /api/calendar/sync` (sincronización manual para tandas ya agendadas) y `DELETE /api/calendar/connection`.
+  - Sincronización *best-effort* al crear o actualizar tandas agendadas (`POST /api/batches`, `PATCH /api/batches/:id`) y borrado del evento al cerrar (`DONE`) o desagendar.
+- **Interfaz (`packages/washy-ui/`):**
+  - Nueva sección *quiet* **Google Calendar** en `app/settings.tsx` con estado (`Conectado` / `Pausado` / `Sin conectar`), contador de tandas sincronizadas, última sincronización y acciones `>= 48dp` (**Conectar Google Calendar**, **Sincronizar ahora**, **Pausar / Reanudar**, **Desconectar**).
+
+---
+
 ## 2026-12-29 · Gestor Multi-Dispositivo Estilo Google Devices (`BL-NUDGE-001`)
 
 - **Esquema y dominio (`packages/washy-core/`):**

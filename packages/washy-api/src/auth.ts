@@ -24,7 +24,16 @@ export interface SessionPayload {
 export interface OAuthStatePayload {
   state: string;
   codeVerifier: string;
+  purpose?: 'login' | 'calendar';
+  userId?: string;
   exp: number;
+}
+
+export interface GoogleTokenResult {
+  accessToken: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  scope?: string;
 }
 
 export interface GoogleUserInfo {
@@ -32,6 +41,7 @@ export interface GoogleUserInfo {
   email: string;
   email_verified: boolean;
   name: string;
+  tokens?: GoogleTokenResult;
 }
 
 export function loadAuthConfig(env: NodeJS.ProcessEnv = process.env): AuthConfig {
@@ -98,19 +108,25 @@ export function createPkcePair(): { codeVerifier: string; codeChallenge: string 
 export function buildGoogleAuthUrl(
   config: AuthConfig,
   state: string,
-  codeChallenge: string
+  codeChallenge: string,
+  options?: { extraScopes?: string[]; accessTypeOffline?: boolean; forceConsent?: boolean }
 ): string {
   const redirectUri = `${config.appOrigin}/api/auth/google/callback`;
+  const scopes = ['openid', 'email', 'profile', ...(options?.extraScopes ?? [])].join(' ');
   const params = new URLSearchParams({
     client_id: config.googleClientId,
     redirect_uri: redirectUri,
     response_type: 'code',
-    scope: 'openid email profile',
+    scope: scopes,
     state,
     code_challenge: codeChallenge,
     code_challenge_method: 'S256',
-    prompt: 'select_account',
+    prompt: options?.forceConsent ? 'consent' : 'select_account',
   });
+  if (options?.accessTypeOffline) {
+    params.set('access_type', 'offline');
+    params.set('include_granted_scopes', 'true');
+  }
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 
@@ -222,7 +238,12 @@ export async function exchangeGoogleCode(
     throw new Error(`Google token exchange failed with status ${tokenRes.status}`);
   }
 
-  const tokenJson = (await tokenRes.json()) as { access_token?: string };
+  const tokenJson = (await tokenRes.json()) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    scope?: string;
+  };
   if (!tokenJson.access_token) {
     throw new Error('Google token response missing access_token');
   }
@@ -245,5 +266,11 @@ export async function exchangeGoogleCode(
     email: info.email,
     email_verified: Boolean(info.email_verified),
     name: info.name || info.email,
+    tokens: {
+      accessToken: tokenJson.access_token,
+      refreshToken: tokenJson.refresh_token,
+      expiresIn: tokenJson.expires_in,
+      scope: tokenJson.scope,
+    },
   };
 }

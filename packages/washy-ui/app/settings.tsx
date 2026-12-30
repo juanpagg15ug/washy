@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useRouter } from 'expo-router';
+import { Platform } from 'react-native';
 import {
   Bell,
   BellOff,
@@ -31,13 +32,19 @@ import {
 import { useAuth } from '../src/shared/auth/AuthProvider';
 import {
   deletePushDevice,
+  disconnectCalendar,
+  fetchCalendarStatus,
   fetchPushDevices,
   fetchPushPublicKey,
   fetchSettings,
+  getGoogleCalendarConnectUrl,
   saveSettings,
   sendTestPush,
+  syncCalendarNow,
   testPushDevice,
+  updateCalendarEnabled,
   updatePushDevice,
+  type GoogleCalendarStatus,
   type WashyPushDevice,
 } from '../src/shared/lib/api';
 import {
@@ -96,6 +103,22 @@ export default function SettingsScreen() {
   } | null>(null);
   const pushSupported = isWebPushSupported();
 
+  const [calStatus, setCalStatus] = useState<GoogleCalendarStatus | null>(null);
+  const [calBusy, setCalBusy] = useState(false);
+  const [calNotice, setCalNotice] = useState<{
+    tone: 'success' | 'warning' | 'error' | 'info';
+    message: string;
+  } | null>(null);
+
+  const refreshCalendarState = useCallback(async () => {
+    try {
+      const status = await fetchCalendarStatus();
+      setCalStatus(status);
+    } catch {
+      setCalStatus(null);
+    }
+  }, []);
+
   const currentDeviceRegistered = Boolean(
     currentEndpointHash && pushDevices.some((d) => d.endpointHash === currentEndpointHash)
   );
@@ -142,7 +165,27 @@ export default function SettingsScreen() {
   useEffect(() => {
     loadSettings();
     refreshPushState();
-  }, [loadSettings, refreshPushState]);
+    refreshCalendarState();
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      const param = new URLSearchParams(window.location.search).get('calendar');
+      if (param === 'connected') {
+        setCalNotice({
+          tone: 'success',
+          message: 'Google Calendar conectado. Toca "Sincronizar ahora" para subir tus tandas agendadas.',
+        });
+      } else if (param === 'missing_scope') {
+        setCalNotice({
+          tone: 'warning',
+          message: 'No se otorgó el permiso para editar eventos en Google Calendar. Vuelve a conectar.',
+        });
+      } else if (param === 'error' || param === 'unauthorized') {
+        setCalNotice({
+          tone: 'error',
+          message: 'No pudimos conectar Google Calendar. Verifica que la API esté habilitada e intenta de nuevo.',
+        });
+      }
+    }
+  }, [loadSettings, refreshPushState, refreshCalendarState]);
 
   const handleEnablePush = async () => {
     setPushBusy(true);
@@ -323,6 +366,88 @@ export default function SettingsScreen() {
       });
     } finally {
       setBusyDeviceId(null);
+    }
+  };
+
+  const handleConnectCalendar = () => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      window.location.assign(getGoogleCalendarConnectUrl());
+    }
+  };
+
+  const handleSyncCalendar = async () => {
+    setCalBusy(true);
+    setCalNotice(null);
+    try {
+      const res = await syncCalendarNow();
+      await refreshCalendarState();
+      if (res.failedCount > 0) {
+        setCalNotice({
+          tone: 'warning',
+          message: res.lastError || 'Algunas tandas no pudieron sincronizarse con Google Calendar.',
+        });
+      } else if (res.syncedCount > 0) {
+        setCalNotice({
+          tone: 'success',
+          message: `${res.syncedCount} ${res.syncedCount === 1 ? 'tanda sincronizada' : 'tandas sincronizadas'} en Google Calendar.`,
+        });
+      } else {
+        setCalNotice({
+          tone: 'info',
+          message: 'Calendario al día. No hay tandas agendadas pendientes de sincronizar.',
+        });
+      }
+    } catch {
+      setCalNotice({
+        tone: 'error',
+        message: 'No pudimos sincronizar con Google Calendar. Intenta de nuevo.',
+      });
+    } finally {
+      setCalBusy(false);
+    }
+  };
+
+  const handleToggleCalendar = async () => {
+    if (!calStatus) return;
+    setCalBusy(true);
+    setCalNotice(null);
+    const nextEnabled = !calStatus.enabled;
+    try {
+      await updateCalendarEnabled(nextEnabled);
+      await refreshCalendarState();
+      setCalNotice({
+        tone: 'success',
+        message: nextEnabled
+          ? 'Sincronización con Google Calendar reanudada.'
+          : 'Sincronización con Google Calendar pausada.',
+      });
+    } catch {
+      setCalNotice({
+        tone: 'error',
+        message: 'No pudimos actualizar Google Calendar. Intenta de nuevo.',
+      });
+    } finally {
+      setCalBusy(false);
+    }
+  };
+
+  const handleDisconnectCalendar = async () => {
+    setCalBusy(true);
+    setCalNotice(null);
+    try {
+      await disconnectCalendar();
+      await refreshCalendarState();
+      setCalNotice({
+        tone: 'success',
+        message: 'Google Calendar desconectado.',
+      });
+    } catch {
+      setCalNotice({
+        tone: 'error',
+        message: 'No pudimos desconectar Google Calendar. Intenta de nuevo.',
+      });
+    } finally {
+      setCalBusy(false);
     }
   };
 
@@ -865,7 +990,153 @@ export default function SettingsScreen() {
             ) : null}
           </View>
 
-          {/* Sección 5 · Cuenta y acceso */}
+          {/* Sección 5 · Google Calendar */}
+          <View style={styles.section}>
+            <Text style={[typography.section, { color: colors.ink }]} accessibilityRole="header">
+              Google Calendar
+            </Text>
+            <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
+              <View style={styles.boxHeader}>
+                <Calendar
+                  size={iconTokens.md}
+                  color={calStatus?.connected && calStatus.enabled ? colors.accent : colors.muted}
+                  strokeWidth={iconTokens.strokeWidth}
+                />
+                <Text style={[typography.label, { color: colors.ink }]}>
+                  {calStatus?.connected
+                    ? calStatus.enabled
+                      ? 'Google Calendar conectado'
+                      : 'Sincronización pausada'
+                    : 'Conectar Google Calendar'}
+                </Text>
+              </View>
+
+              <View style={styles.devicePills}>
+                {calStatus?.connected ? (
+                  <StatusPill
+                    label={calStatus.enabled ? 'Conectado' : 'Pausado'}
+                    tone={calStatus.enabled ? 'viable' : 'caution'}
+                  />
+                ) : (
+                  <StatusPill label="Sin conectar" tone="neutral" />
+                )}
+                {calStatus?.connected ? (
+                  <StatusPill
+                    label={`${calStatus.upcomingSyncedCount} ${calStatus.upcomingSyncedCount === 1 ? 'tanda sincronizada' : 'tandas sincronizadas'}`}
+                    tone="neutral"
+                  />
+                ) : null}
+              </View>
+
+              <Text style={[typography.body, { color: colors.muted }]}>
+                {!calStatus?.oauthConfigured
+                  ? 'Google OAuth no está configurado en este entorno local.'
+                  : calStatus.connected
+                    ? calStatus.lastSyncedAt
+                      ? `Última sincronización: ${new Date(calStatus.lastSyncedAt).toLocaleString('es-MX', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}.`
+                      : 'Cada tanda agendada se creará automáticamente en tu calendario principal.'
+                    : 'Crea y actualiza automáticamente un evento en tu calendario cuando agendas una tanda.'}
+              </Text>
+
+              {calStatus?.lastError ? (
+                <InlineNotice tone="warning" message={calStatus.lastError} />
+              ) : null}
+
+              {calNotice ? (
+                <InlineNotice
+                  tone={calNotice.tone}
+                  message={calNotice.message}
+                  onDismiss={() => setCalNotice(null)}
+                />
+              ) : null}
+
+              {calStatus?.oauthConfigured ? (
+                calStatus.connected ? (
+                  <View style={styles.deviceActions}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Sincronizar tandas agendadas con Google Calendar"
+                      disabled={calBusy || !calStatus.enabled}
+                      onPress={handleSyncCalendar}
+                      style={[
+                        styles.deviceActionBtn,
+                        {
+                          backgroundColor: colors.surfaceElevated,
+                          borderColor: colors.borderInteractive,
+                        },
+                      ]}
+                    >
+                      <Calendar
+                        size={iconTokens.sm}
+                        color={colors.ink}
+                        strokeWidth={iconTokens.strokeWidth}
+                      />
+                      <Text style={[typography.meta, { color: colors.ink }]}>Sincronizar ahora</Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        calStatus.enabled
+                          ? 'Pausar sincronización con Google Calendar'
+                          : 'Reanudar sincronización con Google Calendar'
+                      }
+                      disabled={calBusy}
+                      onPress={handleToggleCalendar}
+                      style={[
+                        styles.deviceActionBtn,
+                        {
+                          backgroundColor: colors.surfaceElevated,
+                          borderColor: colors.borderInteractive,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.meta, { color: colors.ink }]}>
+                        {calStatus.enabled ? 'Pausar' : 'Reanudar'}
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Desconectar Google Calendar"
+                      disabled={calBusy}
+                      onPress={handleDisconnectCalendar}
+                      style={[
+                        styles.deviceActionBtn,
+                        {
+                          backgroundColor: colors.surfaceElevated,
+                          borderColor: colors.borderInteractive,
+                        },
+                      ]}
+                    >
+                      <Trash2
+                        size={iconTokens.sm}
+                        color={colors.statusAlertInk}
+                        strokeWidth={iconTokens.strokeWidth}
+                      />
+                      <Text style={[typography.meta, { color: colors.statusAlertInk }]}>Desconectar</Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <PhysicalButton
+                    label="Conectar Google Calendar"
+                    variant="secondary"
+                    size="compact"
+                    icon={
+                      <Calendar
+                        size={iconTokens.sm}
+                        color={colors.ink}
+                        strokeWidth={iconTokens.strokeWidth}
+                      />
+                    }
+                    onPress={handleConnectCalendar}
+                  />
+                )
+              ) : null}
+            </View>
+          </View>
+
+          {/* Sección 6 · Cuenta y acceso */}
           <View style={styles.section}>
             <Text style={[typography.section, { color: colors.ink }]} accessibilityRole="header">
               Cuenta y acceso

@@ -280,3 +280,41 @@ export function testPushDevice(
 export function deletePushDevice(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/push/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
+
+export interface GoogleCalendarStatus {
+  oauthConfigured: boolean;
+  connected: boolean;
+  enabled: boolean;
+  hasCalendarScope: boolean;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  upcomingSyncedCount: number;
+}
+
+export function getGoogleCalendarConnectUrl(): string {
+  return `${getApiBaseUrl()}/api/calendar/connect`;
+}
+
+export function fetchCalendarStatus(): Promise<GoogleCalendarStatus> {
+  return apiFetch('/api/calendar/status');
+}
+
+export function updateCalendarEnabled(enabled: boolean): Promise<{ ok: boolean; enabled: boolean }> {
+  return apiFetch('/api/calendar/status', {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export function syncCalendarNow(): Promise<{
+  ok: boolean;
+  syncedCount: number;
+  failedCount: number;
+  lastError: string | null;
+}> {
+  return apiFetch('/api/calendar/sync', { method: 'POST' });
+}
+
+export function disconnectCalendar(): Promise<{ ok: boolean }> {
+  return apiFetch('/api/calendar/connection', { method: 'DELETE' });
+}

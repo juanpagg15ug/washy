@@ -1,0 +1,192 @@
+import type { AuthConfig } from './auth';
+
+export const GOOGLE_CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
+
+export interface GoogleCalendarConnectionRecord {
+  userId: string;
+  refreshToken: string;
+  accessToken: string | null;
+  expiresAt: Date | null;
+  scope: string | null;
+  calendarId: string;
+  enabled: boolean;
+  lastSyncedAt: Date | null;
+  lastError: string | null;
+}
+
+export interface CalendarTokenUpdate {
+  accessToken: string;
+  expiresAt: Date;
+}
+
+export interface CalendarEventSyncInput {
+  batchId: string;
+  batchNumber?: string | null;
+  label?: string | null;
+  scheduledAtIso: string;
+  durationMins?: number;
+  existingEventId?: string | null;
+  appOrigin: string;
+}
+
+export interface CalendarSyncClient {
+  upsertBatchEvent(
+    conn: GoogleCalendarConnectionRecord,
+    input: CalendarEventSyncInput
+  ): Promise<{ eventId: string; updatedToken?: CalendarTokenUpdate }>;
+  deleteBatchEvent(
+    conn: GoogleCalendarConnectionRecord,
+    eventId: string
+  ): Promise<{ ok: boolean; updatedToken?: CalendarTokenUpdate }>;
+}
+
+export function buildCalendarEventPayload(input: CalendarEventSyncInput) {
+  const startDate = new Date(input.scheduledAtIso);
+  if (Number.isNaN(startDate.getTime())) {
+    throw new Error('INVALID_SCHEDULE_DATE');
+  }
+  const durationMins =
+    typeof input.durationMins === 'number' && Number.isFinite(input.durationMins) && input.durationMins > 0
+      ? Math.round(input.durationMins)
+      : 60;
+  const endDate = new Date(startDate.getTime() + durationMins * 60 * 1000);
+
+  const displayName =
+    (input.label && input.label.trim()) ||
+    (input.batchNumber && input.batchNumber.trim()) ||
+    'Tanda agendada';
+  const summary = input.batchNumber && input.label?.trim()
+    ? `Lavado · ${input.batchNumber.trim()} · ${input.label.trim()}`
+    : `Lavado · ${displayName}`;
+
+  const link = `${input.appOrigin.replace(/\/+$/, '')}/batch/${encodeURIComponent(input.batchId)}`;
+  const description = [
+    'Tanda agendada desde Washy.',
+    `Abrir en Washy: ${link}`,
+  ].join('\n');
+
+  return {
+    summary,
+    description,
+    start: { dateTime: startDate.toISOString() },
+    end: { dateTime: endDate.toISOString() },
+    reminders: {
+      useDefault: false,
+      overrides: [{ method: 'popup', minutes: 10 }],
+    },
+    extendedProperties: {
+      private: {
+        washyBatchId: input.batchId,
+      },
+    },
+  };
+}
+
+export function createGoogleCalendarClient(authConfig: AuthConfig): CalendarSyncClient {
+  async function getValidAccessToken(
+    conn: GoogleCalendarConnectionRecord
+  ): Promise<{ token: string; updatedToken?: CalendarTokenUpdate }> {
+    const now = Date.now();
+    const expiresMs = conn.expiresAt instanceof Date ? conn.expiresAt.getTime() : 0;
+    if (conn.accessToken && expiresMs > now + 60 * 1000) {
+      return { token: conn.accessToken };
+    }
+
+    const body = new URLSearchParams({
+      client_id: authConfig.googleClientId,
+      client_secret: authConfig.googleClientSecret,
+      refresh_token: conn.refreshToken,
+      grant_type: 'refresh_token',
+    });
+
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+
+    if (!tokenRes.ok) {
+      throw new Error(`No pudimos renovar el acceso a Google Calendar (HTTP ${tokenRes.status}).`);
+    }
+
+    const json = (await tokenRes.json()) as { access_token?: string; expires_in?: number };
+    if (!json.access_token) {
+      throw new Error('Google no devolvió un token válido para Calendar.');
+    }
+
+    const expiresInSecs = typeof json.expires_in === 'number' ? json.expires_in : 3600;
+    const expiresAt = new Date(now + expiresInSecs * 1000);
+    return {
+      token: json.access_token,
+      updatedToken: { accessToken: json.access_token, expiresAt },
+    };
+  }
+
+  return {
+    async upsertBatchEvent(conn, input) {
+      const { token, updatedToken } = await getValidAccessToken(conn);
+      const calendarId = encodeURIComponent(conn.calendarId || 'primary');
+      const payload = buildCalendarEventPayload(input);
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      };
+
+      if (input.existingEventId) {
+        const patchUrl = `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events/${encodeURIComponent(input.existingEventId)}`;
+        const patchRes = await fetch(patchUrl, {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        if (patchRes.ok) {
+          const data = (await patchRes.json()) as { id?: string };
+          return { eventId: data.id || input.existingEventId, updatedToken };
+        }
+        if (patchRes.status !== 404 && patchRes.status !== 410) {
+          throw new Error(`Error al actualizar el evento en Google Calendar (HTTP ${patchRes.status}).`);
+        }
+      }
+
+      const createUrl = `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events`;
+      const createRes = await fetch(createUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      if (!createRes.ok) {
+        throw new Error(`Error al crear el evento en Google Calendar (HTTP ${createRes.status}).`);
+      }
+      const created = (await createRes.json()) as { id?: string };
+      if (!created.id) {
+        throw new Error('Google Calendar no devolvió el identificador del evento.');
+      }
+      return { eventId: created.id, updatedToken };
+    },
+
+    async deleteBatchEvent(conn, eventId) {
+      const { token, updatedToken } = await getValidAccessToken(conn);
+      const calendarId = encodeURIComponent(conn.calendarId || 'primary');
+      const url = `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events/${encodeURIComponent(eventId)}`;
+      const res = await fetch(url, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok || res.status === 404 || res.status === 410) {
+        return { ok: true, updatedToken };
+      }
+      throw new Error(`Error al quitar el evento de Google Calendar (HTTP ${res.status}).`);
+    },
+  };
+}
+
+export function createNoopCalendarClient(): CalendarSyncClient {
+  return {
+    async upsertBatchEvent() {
+      throw new Error('CALENDAR_NOT_CONFIGURED');
+    },
+    async deleteBatchEvent() {
+      return { ok: false };
+    },
+  };
+}

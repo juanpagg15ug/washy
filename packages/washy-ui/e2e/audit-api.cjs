@@ -284,6 +284,22 @@ async function installAuditApi(page, options = {}) {
       }
     }
 
+    if (method === 'GET' && pathname === '/api/calendar/status') {
+      await route.fulfill({
+        status: 200,
+        json: {
+          oauthConfigured: false,
+          connected: false,
+          enabled: false,
+          hasCalendarScope: false,
+          lastSyncedAt: null,
+          lastError: null,
+          upcomingSyncedCount: 0,
+        },
+      });
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/settings') {
       await route.fulfill({ status: 200, json: { settings: state.settings } });
       return;

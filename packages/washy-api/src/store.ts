@@ -4,6 +4,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Pool } from 'pg';
 import * as schema from 'washy-core/src/db/schema';
 import type { NaggingProfile } from 'washy-core/src/rules/nagging';
+import type { GoogleCalendarConnectionRecord } from './calendar';
 import type { PushSubscriptionRecord } from './push';
 
 export type BatchRow = typeof schema.batches.$inferSelect;
@@ -86,6 +87,26 @@ export interface WashyStore {
   deletePushSubscription(endpoint: string, userId?: string): Promise<void>;
   deletePushSubscriptionById(id: string, userId?: string): Promise<boolean>;
   touchPushSubscription(endpoint: string): Promise<void>;
+  getGoogleCalendarConnection(userId: string): Promise<GoogleCalendarConnectionRecord | null>;
+  upsertGoogleCalendarConnection(input: {
+    userId: string;
+    userName: string;
+    userEmail: string | null;
+    refreshToken?: string;
+    accessToken?: string | null;
+    expiresAt?: Date | null;
+    scope?: string | null;
+    enabled?: boolean;
+  }): Promise<GoogleCalendarConnectionRecord>;
+  updateGoogleCalendarSyncState(input: {
+    userId: string;
+    accessToken?: string | null;
+    expiresAt?: Date | null;
+    enabled?: boolean;
+    lastSyncedAt?: Date | null;
+    lastError?: string | null;
+  }): Promise<GoogleCalendarConnectionRecord | null>;
+  deleteGoogleCalendarConnection(userId: string): Promise<void>;
 }
 
 export function defaultSettings(userId: string): SettingsRow {
@@ -106,6 +127,7 @@ export function createPgStore(
     batchCategories,
     batchEvents,
     categories,
+    googleCalendarConnections,
     notificationLogs,
     pushSubscriptions,
     users,
@@ -442,6 +464,145 @@ export function createPgStore(
         .update(pushSubscriptions)
         .set({ lastUsedAt: new Date() })
         .where(eq(pushSubscriptions.endpoint, endpoint));
+    },
+    async getGoogleCalendarConnection(userId) {
+      const rows = await db
+        .select()
+        .from(googleCalendarConnections)
+        .where(eq(googleCalendarConnections.userId, userId))
+        .limit(1);
+      const r = rows[0];
+      if (!r) return null;
+      return {
+        userId: r.userId,
+        refreshToken: r.refreshToken,
+        accessToken: r.accessToken ?? null,
+        expiresAt: r.expiresAt ?? null,
+        scope: r.scope ?? null,
+        calendarId: r.calendarId || 'primary',
+        enabled: r.enabled ?? true,
+        lastSyncedAt: r.lastSyncedAt ?? null,
+        lastError: r.lastError ?? null,
+      };
+    },
+    async upsertGoogleCalendarConnection({
+      userId,
+      userName,
+      userEmail,
+      refreshToken,
+      accessToken,
+      expiresAt,
+      scope,
+      enabled,
+    }) {
+      await db
+        .insert(users)
+        .values({ id: userId, name: userName, email: userEmail })
+        .onConflictDoNothing({ target: users.id });
+
+      const existingRows = await db
+        .select()
+        .from(googleCalendarConnections)
+        .where(eq(googleCalendarConnections.userId, userId))
+        .limit(1);
+      const current = existingRows[0];
+
+      if (current) {
+        const [updated] = await db
+          .update(googleCalendarConnections)
+          .set({
+            refreshToken: refreshToken || current.refreshToken,
+            accessToken: accessToken !== undefined ? accessToken : current.accessToken,
+            expiresAt: expiresAt !== undefined ? expiresAt : current.expiresAt,
+            scope: scope !== undefined ? scope : current.scope,
+            enabled: enabled !== undefined ? enabled : current.enabled,
+            lastError: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(googleCalendarConnections.userId, userId))
+          .returning();
+        return {
+          userId: updated.userId,
+          refreshToken: updated.refreshToken,
+          accessToken: updated.accessToken ?? null,
+          expiresAt: updated.expiresAt ?? null,
+          scope: updated.scope ?? null,
+          calendarId: updated.calendarId || 'primary',
+          enabled: updated.enabled ?? true,
+          lastSyncedAt: updated.lastSyncedAt ?? null,
+          lastError: updated.lastError ?? null,
+        };
+      }
+
+      if (!refreshToken) {
+        throw new Error('MISSING_REFRESH_TOKEN');
+      }
+
+      const [inserted] = await db
+        .insert(googleCalendarConnections)
+        .values({
+          userId,
+          refreshToken,
+          accessToken: accessToken ?? null,
+          expiresAt: expiresAt ?? null,
+          scope: scope ?? null,
+          enabled: enabled ?? true,
+          lastError: null,
+        })
+        .returning();
+      return {
+        userId: inserted.userId,
+        refreshToken: inserted.refreshToken,
+        accessToken: inserted.accessToken ?? null,
+        expiresAt: inserted.expiresAt ?? null,
+        scope: inserted.scope ?? null,
+        calendarId: inserted.calendarId || 'primary',
+        enabled: inserted.enabled ?? true,
+        lastSyncedAt: inserted.lastSyncedAt ?? null,
+        lastError: inserted.lastError ?? null,
+      };
+    },
+    async updateGoogleCalendarSyncState({
+      userId,
+      accessToken,
+      expiresAt,
+      enabled,
+      lastSyncedAt,
+      lastError,
+    }) {
+      const existingRows = await db
+        .select()
+        .from(googleCalendarConnections)
+        .where(eq(googleCalendarConnections.userId, userId))
+        .limit(1);
+      const current = existingRows[0];
+      if (!current) return null;
+      const [updated] = await db
+        .update(googleCalendarConnections)
+        .set({
+          accessToken: accessToken !== undefined ? accessToken : current.accessToken,
+          expiresAt: expiresAt !== undefined ? expiresAt : current.expiresAt,
+          enabled: enabled !== undefined ? enabled : current.enabled,
+          lastSyncedAt: lastSyncedAt !== undefined ? lastSyncedAt : current.lastSyncedAt,
+          lastError: lastError !== undefined ? lastError : current.lastError,
+          updatedAt: new Date(),
+        })
+        .where(eq(googleCalendarConnections.userId, userId))
+        .returning();
+      return {
+        userId: updated.userId,
+        refreshToken: updated.refreshToken,
+        accessToken: updated.accessToken ?? null,
+        expiresAt: updated.expiresAt ?? null,
+        scope: updated.scope ?? null,
+        calendarId: updated.calendarId || 'primary',
+        enabled: updated.enabled ?? true,
+        lastSyncedAt: updated.lastSyncedAt ?? null,
+        lastError: updated.lastError ?? null,
+      };
+    },
+    async deleteGoogleCalendarConnection(userId) {
+      await db.delete(googleCalendarConnections).where(eq(googleCalendarConnections.userId, userId));
     },
   };
 }

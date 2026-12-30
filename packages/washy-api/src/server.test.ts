@@ -5,6 +5,12 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadAuthConfig, SESSION_COOKIE_NAME, signPayload } from './auth';
+import {
+  buildCalendarEventPayload,
+  GOOGLE_CALENDAR_SCOPE,
+  type CalendarSyncClient,
+  type GoogleCalendarConnectionRecord,
+} from './calendar';
 import type { PushDispatcher, PushPayload, PushSubscriptionRecord } from './push';
 import { createWashyRequestHandler } from './server';
 import { defaultSettings, type BatchCategoryRow, type BatchRow, type SettingsRow, type WashyStore } from './store';
@@ -17,6 +23,8 @@ interface TestMemoryState {
   settings: Map<string, SettingsRow>;
   pushSubscriptions: PushSubscriptionRecord[];
   sentPushes: Array<{ endpoint: string; payload: PushPayload }>;
+  calendarConnections: Map<string, GoogleCalendarConnectionRecord>;
+  calendarCalls: Array<{ action: 'UPSERT' | 'DELETE'; batchId?: string; eventId?: string }>;
 }
 
 function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
@@ -28,6 +36,8 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
     settings: new Map(),
     pushSubscriptions: [],
     sentPushes: [],
+    calendarConnections: new Map(),
+    calendarCalls: [],
   };
 
   const categories = [
@@ -174,6 +184,52 @@ function createMemoryStore(): { store: WashyStore; state: TestMemoryState } {
       const found = state.pushSubscriptions.find((s) => s.endpoint === endpoint);
       if (found) found.lastUsedAt = new Date();
     },
+    async getGoogleCalendarConnection(userId) {
+      return state.calendarConnections.get(userId) ?? null;
+    },
+    async upsertGoogleCalendarConnection({
+      userId,
+      refreshToken,
+      accessToken,
+      expiresAt,
+      scope,
+      enabled,
+    }) {
+      const existing = state.calendarConnections.get(userId);
+      const next: GoogleCalendarConnectionRecord = {
+        userId,
+        refreshToken: refreshToken || existing?.refreshToken || '',
+        accessToken: accessToken !== undefined ? accessToken : (existing?.accessToken ?? null),
+        expiresAt: expiresAt !== undefined ? expiresAt : (existing?.expiresAt ?? null),
+        scope: scope !== undefined ? scope : (existing?.scope ?? null),
+        calendarId: 'primary',
+        enabled: enabled !== undefined ? enabled : (existing?.enabled ?? true),
+        lastSyncedAt: existing?.lastSyncedAt ?? null,
+        lastError: null,
+      };
+      state.calendarConnections.set(userId, next);
+      return next;
+    },
+    async updateGoogleCalendarSyncState({
+      userId,
+      accessToken,
+      expiresAt,
+      enabled,
+      lastSyncedAt,
+      lastError,
+    }) {
+      const existing = state.calendarConnections.get(userId);
+      if (!existing) return null;
+      if (accessToken !== undefined) existing.accessToken = accessToken;
+      if (expiresAt !== undefined) existing.expiresAt = expiresAt;
+      if (enabled !== undefined) existing.enabled = enabled;
+      if (lastSyncedAt !== undefined) existing.lastSyncedAt = lastSyncedAt;
+      if (lastError !== undefined) existing.lastError = lastError;
+      return existing;
+    },
+    async deleteGoogleCalendarConnection(userId) {
+      state.calendarConnections.delete(userId);
+    },
   };
 
   return { store, state };
@@ -193,7 +249,27 @@ function createMockPushDispatcher(state: TestMemoryState): PushDispatcher {
   };
 }
 
-async function startTestServer(opts: { authRequired: boolean; staticDir: string; withPush?: boolean }) {
+function createMockCalendarClient(state: TestMemoryState): CalendarSyncClient {
+  let seq = 0;
+  return {
+    async upsertBatchEvent(_conn, input) {
+      const eventId = input.existingEventId || `gcal-evt-${++seq}`;
+      state.calendarCalls.push({ action: 'UPSERT', batchId: input.batchId, eventId });
+      return { eventId };
+    },
+    async deleteBatchEvent(_conn, eventId) {
+      state.calendarCalls.push({ action: 'DELETE', eventId });
+      return { ok: true };
+    },
+  };
+}
+
+async function startTestServer(opts: {
+  authRequired: boolean;
+  staticDir: string;
+  withPush?: boolean;
+  withCalendar?: boolean;
+}) {
   const { store, state } = createMemoryStore();
   const secret = 's'.repeat(64);
   const authConfig = loadAuthConfig({
@@ -210,6 +286,7 @@ async function startTestServer(opts: { authRequired: boolean; staticDir: string;
     store,
     staticDir: opts.staticDir,
     pushDispatcher: opts.withPush ? createMockPushDispatcher(state) : undefined,
+    calendarClient: opts.withCalendar ? createMockCalendarClient(state) : undefined,
   });
   const server = http.createServer((req, res) => {
     handler(req, res).catch(() => {
@@ -669,6 +746,99 @@ describe('washy-api HTTP integration tests', () => {
       });
       expect([403, 404]).toContain(traversalRaw.status);
       expect(traversalRaw.body).not.toContain('TOP_SECRET_DO_NOT_SERVE');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('sincroniza tandas agendadas con Google Calendar (sin filtrar tokens, upsert, sync manual, pausa y borrado)', async () => {
+    const payload = buildCalendarEventPayload({
+      batchId: 'b-1',
+      batchNumber: 'T-007',
+      label: 'Toallas',
+      scheduledAtIso: '2026-12-30T16:00:00.000Z',
+      durationMins: 45,
+      appOrigin: 'https://washy.juanpagilg.site',
+    });
+    expect(payload.summary).toBe('Lavado · T-007 · Toallas');
+    expect(payload.description).toContain('https://washy.juanpagilg.site/batch/b-1');
+    expect(payload.end.dateTime).toBe('2026-12-30T16:45:00.000Z');
+
+    const srv = await startTestServer({ authRequired: false, staticDir, withCalendar: true });
+    try {
+      const initialStatus = await (await fetch(`${srv.baseUrl}/api/calendar/status`)).json();
+      expect(initialStatus.connected).toBe(false);
+      expect(initialStatus.refreshToken).toBeUndefined();
+
+      // Crea una tanda agendada ANTES de conectar Calendar
+      const preBatch = (
+        await (
+          await fetch(`${srv.baseUrl}/api/batches`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: 'BACKLOG',
+              metadata: { calendarScheduledAt: '2026-12-30T16:00:00.000Z', label: 'Mañana' },
+            }),
+          })
+        ).json()
+      ).batch;
+      expect(srv.state.calendarCalls.length).toBe(0);
+
+      // Conecta Google Calendar en store
+      srv.state.calendarConnections.set('local-user-default', {
+        userId: 'local-user-default',
+        refreshToken: 'secret-refresh-token',
+        accessToken: 'secret-access-token',
+        expiresAt: new Date(Date.now() + 3600 * 1000),
+        scope: `openid email ${GOOGLE_CALENDAR_SCOPE}`,
+        calendarId: 'primary',
+        enabled: true,
+        lastSyncedAt: null,
+        lastError: null,
+      });
+
+      // Sincronización manual sube la tanda de mañana
+      const syncRes = await (await fetch(`${srv.baseUrl}/api/calendar/sync`, { method: 'POST' })).json();
+      expect(syncRes).toEqual({ ok: true, syncedCount: 1, failedCount: 0, lastError: null });
+      expect(srv.state.calendarCalls).toEqual([
+        { action: 'UPSERT', batchId: preBatch.id, eventId: 'gcal-evt-1' },
+      ]);
+
+      const statusAfter = await (await fetch(`${srv.baseUrl}/api/calendar/status`)).json();
+      expect(statusAfter.connected).toBe(true);
+      expect(statusAfter.enabled).toBe(true);
+      expect(statusAfter.upcomingSyncedCount).toBe(1);
+      expect(statusAfter.refreshToken).toBeUndefined();
+      expect(statusAfter.accessToken).toBeUndefined();
+
+      // Cerrar la tanda elimina el evento de Google Calendar
+      const doneRes = await (
+        await fetch(`${srv.baseUrl}/api/batches/${preBatch.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'DONE' }),
+        })
+      ).json();
+      expect(doneRes.batch.metadata.googleEventId).toBeUndefined();
+      expect(srv.state.calendarCalls[1]).toEqual({ action: 'DELETE', eventId: 'gcal-evt-1' });
+
+      // Pausar y desconectar
+      const pauseRes = await (
+        await fetch(`${srv.baseUrl}/api/calendar/status`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false }),
+        })
+      ).json();
+      expect(pauseRes).toEqual({ ok: true, enabled: false });
+
+      const delRes = await (
+        await fetch(`${srv.baseUrl}/api/calendar/connection`, { method: 'DELETE' })
+      ).json();
+      expect(delRes).toEqual({ ok: true });
+      const finalStatus = await (await fetch(`${srv.baseUrl}/api/calendar/status`)).json();
+      expect(finalStatus.connected).toBe(false);
     } finally {
       await srv.close();
     }
