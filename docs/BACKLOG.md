@@ -38,7 +38,7 @@ _Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + G
 #### `BL-NUDGE-002` — Canal de respaldo anti-olvido con botones interactivos (`Telegram Bot` / `ntfy`)
 - **Estado:** `PENDIENTE`
 - **Ventana objetivo:** `2027-01-21 .. 2027-01-31`
-- **Dependencias:** `BL-NUDGE-001`
+- **Dependencias:** `BL-NUDGE-001` · Referencia: [[adr_arquitectura_dispositivos]]
 - **Módulos:** `packages/washy-api/src/notifications/`, `packages/washy-ui/app/settings.tsx`, `packages/washy-ui/nudge_strategy.md`
 - **Criterios de aceptación:**
   - Adaptador ligero con `fetch()` nativo (cero SaaS externo) configurable desde Ajustes para **Telegram Bot API** (botones inline `[Ya colgué]`, `[Se nubló +2h]`, `[Enjuague 15m]`) o **`ntfy`** (prioridad `urgent` con acciones HTTP en Android para perfil `Firme` usando topic privado/token).
@@ -50,7 +50,7 @@ _Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + G
 #### `BL-CTX-001` — Contexto externo opcional (Health Connect / Samsung Routines)
 - **Estado:** `PENDIENTE` (Google Calendar completo — escritura, `#` Sunsama, `calendarId`, `freeBusy`, limpieza *zombie* y aviso *quiet* en Inicio — entregado el `2026-12-29`)
 - **Ventana objetivo:** `2027-01-10 .. 2027-02-10`
-- **Dependencias:** `BL-NUDGE-001`
+- **Dependencias:** `BL-NUDGE-001` · Referencia: [[adr_arquitectura_dispositivos]]
 - **Módulos:** `packages/washy-core/src/db/schema.ts`, `packages/washy-api/src/`
 - **Criterios de aceptación:**
   - Alimentación manual/webhook (`activityLogs`, Health Connect / Samsung Routines) para ajustar `priorityScore` sin saturar la pantalla principal.
@@ -58,7 +58,7 @@ _Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + G
 #### `BL-NAT-001` — Portabilidad nativa Android/iOS (`lucide-react-native` + `SafeAreaProvider`)
 - **Estado:** `PENDIENTE`
 - **Ventana objetivo:** `2027-03-01 .. 2027-03-31`
-- **Dependencias:** `BL-NUDGE-001` (validar primero notificaciones y nudges en PWA antes de cambiar a nativo)
+- **Dependencias:** `BL-NUDGE-001` · Referencia: [[adr_arquitectura_dispositivos]] (validar primero notificaciones y nudges en PWA antes de cambiar a nativo)
 - **Módulos:** `packages/washy-ui/package.json`, `packages/washy-ui/app/_layout.tsx`, `packages/washy-ui/src/components/ui/`
 - **Criterios de aceptación:**
   - Reemplazar `lucide-react` (Web DOM SVG) por `lucide-react-native` + `react-native-svg`.
@@ -79,10 +79,20 @@ _Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + G
 #### `BL-MULTI-001` — Hogar compartido (Handoff y Máquina Ocupada)
 - **Estado:** `PENDIENTE`
 - **Ventana objetivo:** `2027-05-01 .. 2027-05-31`
-- **Dependencias:** `BL-NUDGE-001`
+- **Dependencias:** `BL-NUDGE-001` · Referencia: [[adr_arquitectura_dispositivos]]
 - **Módulos:** `packages/washy-core/src/db/schema.ts`, `packages/washy-ui/app/(tabs)/index.tsx`, `packages/washy-ui/app/batch/[id].tsx`
 - **Criterios de aceptación:**
   - Soporte para transferir responsabilidad de una tanda (`handlerId`) y botón rápido `[Máquina ocupada por otra persona]` con temporizador pasivo.
+
+#### `BL-DRYER-001` — Soporte opcional para secadora (rama alternativa al tendedero)
+- **Estado:** `PENDIENTE`
+- **Ventana objetivo:** `2027-06-01 .. 2027-06-30`
+- **Dependencias:** Ninguna (el *happy path* actual asume secado al sol/tendedero sin complejidad extra)
+- **Módulos:** `packages/washy-core/src/rules/reconciliation.ts`, `packages/washy-ui/src/features/ritual/RitualStepViews.tsx`, `packages/washy-ui/app/(tabs)/index.tsx`
+- **Criterios de aceptación:**
+  - Preferencia opcional en Ajustes (`hasDryer: boolean`, default `false`) para no mostrar preguntas ni controles de secadora a quien solo usa tendedero.
+  - Cuando esté activa, añadir ubicación `DRYER` como alternativa a `CLOTHESLINE` con su propio reloj absoluto y liberación de lavadora al transferir.
+  - Mantener el *happy path* de tendedero intacto y sin ramas innecesarias.
 
 ---
 
