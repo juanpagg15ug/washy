@@ -81,7 +81,7 @@ export function TimeCheckStep({
   const { colors } = useTheme();
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={1} totalSteps={8} stepLabel="Energía de hoy" />
+      <PipelineStepper currentStep={1} totalSteps={9} stepLabel="Energía de hoy" />
 
       <View style={styles.headingBlock}>
         <Text style={[typography.display, { color: colors.ink }]}>
@@ -140,7 +140,7 @@ export function AnchorStep({
   const { colors } = useTheme();
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={2} totalSteps={8} stepLabel="Preparar el ambiente" />
+      <PipelineStepper currentStep={2} totalSteps={9} stepLabel="Preparar el ambiente" />
 
       <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
         <View style={styles.iconPair}>
@@ -195,7 +195,7 @@ export function ClassificationStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={3} totalSteps={8} stepLabel="Clasificar carga" />
+      <PipelineStepper currentStep={3} totalSteps={9} stepLabel="Clasificar carga" />
 
       <View style={styles.headingBlock}>
         <Text style={[typography.display, { color: colors.ink }]}>
@@ -301,7 +301,7 @@ export function TransportToWasherStep({
   const { colors } = useTheme();
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={4} totalSteps={8} stepLabel="Llevar a lavadora" />
+      <PipelineStepper currentStep={4} totalSteps={9} stepLabel="Llevar a lavadora" />
 
       <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
         <View style={[styles.iconBadge, { backgroundColor: colors.surfaceElevated, borderColor: colors.borderSubtle }]}>
@@ -348,6 +348,7 @@ export function TransportToWasherStep({
 export function LoadWasherStep({
   categoryLabel,
   plannedDurationMins,
+  historicalSampleCount,
   safeDefault,
   saving,
   onStartWashing,
@@ -355,6 +356,7 @@ export function LoadWasherStep({
 }: {
   categoryLabel?: string;
   plannedDurationMins: number;
+  historicalSampleCount?: number;
   safeDefault?: boolean;
   saving: boolean;
   onStartWashing: (durationMins: number) => void;
@@ -366,7 +368,7 @@ export function LoadWasherStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={5} totalSteps={8} stepLabel="Cargar y encender" />
+      <PipelineStepper currentStep={5} totalSteps={9} stepLabel="Cargar y encender" />
 
       <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
         <View style={[styles.iconBadge, { backgroundColor: colors.surfaceElevated, borderColor: colors.borderSubtle }]}>
@@ -391,9 +393,10 @@ export function LoadWasherStep({
           </Text>
           <View style={styles.durationControls}>
             <PhysicalButton
-              label="-10 min"
+              label="10 min"
               variant="secondary"
               size="compact"
+              accessibilityLabel="Restar 10 min"
               icon={<Minus size={iconTokens.sm} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
               onPress={() => setDurationMins((prev) => Math.max(10, prev - 10))}
             />
@@ -401,9 +404,10 @@ export function LoadWasherStep({
               {durationMins} min
             </Text>
             <PhysicalButton
-              label="+10 min"
+              label="10 min"
               variant="secondary"
               size="compact"
+              accessibilityLabel="Sumar 10 min"
               icon={<Plus size={iconTokens.sm} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
               onPress={() => setDurationMins((prev) => Math.min(180, prev + 10))}
             />
@@ -411,6 +415,11 @@ export function LoadWasherStep({
           <Text style={[typography.meta, styles.tabular, { color: colors.accent }]}>
             Si la enciendes ahora, termina aprox. a las {previewFinish}
           </Text>
+          {typeof historicalSampleCount === 'number' && historicalSampleCount >= 3 ? (
+            <Text style={[typography.meta, { color: colors.muted }]}>
+              Estimado con base en tus últimas {historicalSampleCount} tandas reales.
+            </Text>
+          ) : null}
         </View>
       </View>
 
@@ -448,7 +457,7 @@ export function SoakingStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={4} totalSteps={8} stepLabel="Remojo nocturno" />
+      <PipelineStepper currentStep={4} totalSteps={9} stepLabel="Remojo nocturno" />
 
       <View style={styles.headingBlock}>
         <Text style={[typography.display, { color: colors.ink }]}>
@@ -530,7 +539,7 @@ export function WashingStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={6} totalSteps={8} stepLabel="Lavadora en marcha" />
+      <PipelineStepper currentStep={6} totalSteps={9} stepLabel="Lavadora en marcha" />
 
       <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
         <View style={[styles.iconBadge, { backgroundColor: colors.statusViableBg, borderColor: colors.statusViableBorder }]}>
@@ -555,24 +564,31 @@ export function WashingStep({
           loading={saving}
           onPress={onMarkFinished}
         />
-        <View style={styles.extendRow}>
-          <View style={styles.flexButton}>
-            <PhysicalButton
-              label="Sigue lavando · +15 min"
-              variant="secondary"
-              size="compact"
-              loading={saving}
-              onPress={() => onExtendWash(15)}
-            />
-          </View>
-          <View style={styles.flexButton}>
-            <PhysicalButton
-              label="+30 min"
-              variant="secondary"
-              size="compact"
-              loading={saving}
-              onPress={() => onExtendWash(30)}
-            />
+        <View style={styles.extendBlock}>
+          <Text style={[typography.meta, { color: colors.muted }]}>
+            ¿Sigue lavando? Sumar tiempo:
+          </Text>
+          <View style={styles.extendRow}>
+            <View style={styles.flexButton}>
+              <PhysicalButton
+                label="+15 min"
+                variant="secondary"
+                size="compact"
+                accessibilityLabel="Sigue lavando, +15 min"
+                loading={saving}
+                onPress={() => onExtendWash(15)}
+              />
+            </View>
+            <View style={styles.flexButton}>
+              <PhysicalButton
+                label="+30 min"
+                variant="secondary"
+                size="compact"
+                accessibilityLabel="Sigue lavando, +30 min"
+                loading={saving}
+                onPress={() => onExtendWash(30)}
+              />
+            </View>
           </View>
         </View>
         <PhysicalButton
@@ -614,7 +630,7 @@ export function HangingStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={7} totalSteps={8} stepLabel="Sacar y colgar" />
+      <PipelineStepper currentStep={7} totalSteps={9} stepLabel="Sacar y colgar" />
 
       <InlineNotice
         tone={needsSosRinse ? 'error' : 'warning'}
@@ -668,24 +684,31 @@ export function HangingStep({
               icon={<Box size={iconTokens.md} color={colors.ink} strokeWidth={iconTokens.strokeWidth} />}
               onPress={onMoveToWetBox}
             />
-            <View style={styles.extendRow}>
-              <View style={styles.flexButton}>
-                <PhysicalButton
-                  label="Sigue lavando · +15 min"
-                  variant="secondary"
-                  size="compact"
-                  loading={saving}
-                  onPress={() => onExtendWash(15)}
-                />
-              </View>
-              <View style={styles.flexButton}>
-                <PhysicalButton
-                  label="+30 min"
-                  variant="secondary"
-                  size="compact"
-                  loading={saving}
-                  onPress={() => onExtendWash(30)}
-                />
+            <View style={styles.extendBlock}>
+              <Text style={[typography.meta, { color: colors.muted }]}>
+                ¿Sigue lavando? Sumar tiempo:
+              </Text>
+              <View style={styles.extendRow}>
+                <View style={styles.flexButton}>
+                  <PhysicalButton
+                    label="+15 min"
+                    variant="secondary"
+                    size="compact"
+                    accessibilityLabel="Sigue lavando, +15 min"
+                    loading={saving}
+                    onPress={() => onExtendWash(15)}
+                  />
+                </View>
+                <View style={styles.flexButton}>
+                  <PhysicalButton
+                    label="+30 min"
+                    variant="secondary"
+                    size="compact"
+                    accessibilityLabel="Sigue lavando, +30 min"
+                    loading={saving}
+                    onPress={() => onExtendWash(30)}
+                  />
+                </View>
               </View>
             </View>
           </>
@@ -736,7 +759,7 @@ export function DryingStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={8} totalSteps={8} stepLabel={inDryBox ? 'Subir al cuarto' : 'Secándose'} />
+      <PipelineStepper currentStep={8} totalSteps={9} stepLabel={inDryBox ? 'Subir al cuarto' : 'Secándose'} />
 
       <View style={[styles.surfaceCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
         <View style={[styles.iconBadge, { backgroundColor: colors.surfaceElevated, borderColor: colors.borderSubtle }]}>
@@ -830,7 +853,7 @@ export function ClosureStep({
   if (!selectedGoal) {
     return (
       <View style={styles.section}>
-        <PipelineStepper currentStep={8} totalSteps={8} stepLabel="Cierre sin culpa" />
+        <PipelineStepper currentStep={9} totalSteps={9} stepLabel="Cierre sin culpa" />
 
         <View style={styles.headingBlock}>
           <Text style={[typography.display, { color: colors.ink }]}>
@@ -909,7 +932,7 @@ export function ClosureStep({
 
   return (
     <View style={styles.section}>
-      <PipelineStepper currentStep={8} totalSteps={8} stepLabel="Ejecutar cierre" />
+      <PipelineStepper currentStep={9} totalSteps={9} stepLabel="Ejecutar cierre" />
 
       <View style={styles.headingBlock}>
         <Text style={[typography.display, { color: colors.ink }]}>{goalTitle}</Text>
@@ -1034,6 +1057,9 @@ const styles = StyleSheet.create({
   durationValue: {
     textAlign: 'center',
     minWidth: 80,
+  },
+  extendBlock: {
+    gap: spacing.xs,
   },
   extendRow: {
     flexDirection: 'row',

@@ -9,6 +9,10 @@ import {
   type ReconcilableBatchMetadata,
 } from 'washy-core/src/rules/reconciliation';
 import { resolveBatchNumber } from 'washy-core/src/rules/batchNumber';
+import {
+  estimateWashDurationMins,
+  type ThroughputBatchMetadata,
+} from 'washy-core/src/rules/throughputStats';
 import { checkSemaphore, type SemaphoreColor } from 'washy-core/src/rules/semaphore';
 import { IconButton, InlineNotice, PhysicalButton, RitualScreenShell, StatusPill } from '../../src/components/ui';
 import {
@@ -56,6 +60,7 @@ export default function BatchFlowScreen() {
   const [saving, setSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [batch, setBatch] = useState<WashyBatch | null>(null);
+  const [allBatchesList, setAllBatchesList] = useState<WashyBatch[]>([]);
   const [batchCode, setBatchCode] = useState<string>('T-001');
   const [flowStep, setFlowStep] = useState<RitualStep>('TIME_CHECK');
   const [closureGoal, setClosureGoal] = useState<ClosureGoal | null>(null);
@@ -124,6 +129,7 @@ export default function BatchFlowScreen() {
 
       const meta = (b.metadata ?? {}) as WashyBatchMetadata;
       setBatch(b);
+      setAllBatchesList(allBatches);
       setBatchCode(
         resolveBatchNumber(
           { id: b.id, createdAt: b.createdAt, metadata: meta },
@@ -348,6 +354,8 @@ export default function BatchFlowScreen() {
       machineFinishedAt: undefined,
       needsHangingAlert: false,
       naggingNotificationsSent: 0,
+      washExtendedMins: (currentMeta.washExtendedMins ?? 0) + extraMins,
+      washExtensionCount: (currentMeta.washExtensionCount ?? 0) + 1,
       location: 'WASHER',
       lastStep: 'WASHING',
     });
@@ -433,8 +441,18 @@ export default function BatchFlowScreen() {
 
   const handleMarkWashFinished = async () => {
     const finishedAt = Date.now();
+    const currentMeta = (batch?.metadata ?? {}) as WashyBatchMetadata;
+    const rawActualMins =
+      typeof currentMeta.washStartedAt === 'number' && finishedAt > currentMeta.washStartedAt
+        ? Math.round((finishedAt - currentMeta.washStartedAt) / MS_PER_MIN)
+        : null;
+    const actualWashMins =
+      rawActualMins !== null && rawActualMins >= 5 && rawActualMins <= 240
+        ? rawActualMins
+        : undefined;
     const ok = await patchMetadata({
       machineFinishedAt: finishedAt,
+      ...(actualWashMins !== undefined ? { actualWashMins } : {}),
       needsHangingAlert: true,
       lastStep: 'HANGING',
     });
@@ -553,6 +571,7 @@ export default function BatchFlowScreen() {
     const ok = await updateBatch('DONE', {
       location: currentMeta.closureGoal === 'ELITE' ? 'CLOSET' : 'ROOM_BUFFER',
       humanFrictionFoldingMins,
+      foldingCompletedAt: Date.now(),
       lastStep: 'DONE',
     });
     if (ok) {
@@ -610,6 +629,17 @@ export default function BatchFlowScreen() {
     typeof meta.dryingStartedAt === 'number'
       ? meta.dryingStartedAt + (meta.estimatedDryingMins ?? 240) * MS_PER_MIN
       : undefined;
+
+  const adaptiveWashEstimate = estimateWashDurationMins({
+    batches: allBatchesList.map((row) => ({
+      id: row.id,
+      status: row.status,
+      metadata: (row.metadata ?? null) as ThroughputBatchMetadata | null,
+    })),
+    categoryId: meta.categoryId,
+    categoryName: meta.categoryName,
+    fallbackMins: meta.plannedDurationMins ?? 30,
+  });
 
   const contextTitle =
     (meta.label && meta.label.trim().length > 0 ? meta.label.trim() : null) ??
@@ -753,7 +783,12 @@ export default function BatchFlowScreen() {
           categoryLabel={
             meta.categoryName ? formatCategoryPlainName(meta.categoryName) : undefined
           }
-          plannedDurationMins={meta.plannedDurationMins ?? 30}
+          plannedDurationMins={adaptiveWashEstimate.estimatedMins}
+          historicalSampleCount={
+            adaptiveWashEstimate.source === 'historical'
+              ? adaptiveWashEstimate.sampleCount
+              : undefined
+          }
           safeDefault={meta.safeDefault}
           saving={saving}
           onStartWashing={(durationMins) =>

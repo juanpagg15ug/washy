@@ -38,6 +38,10 @@ export interface WashyBatchMetadata extends ReconcilableBatchMetadata {
   safeDefault?: boolean;
   humanFrictionHangingMins?: number;
   humanFrictionFoldingMins?: number;
+  actualWashMins?: number;
+  washExtendedMins?: number;
+  washExtensionCount?: number;
+  foldingCompletedAt?: number;
   realDryingMinutes?: number;
   isAnomalyFiltered?: boolean;
   initiationDelayMins?: number;

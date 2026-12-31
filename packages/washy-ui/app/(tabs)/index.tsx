@@ -14,6 +14,7 @@ import {
 import { useFocusEffect, useRouter } from 'expo-router';
 import {
   countActiveWip,
+  getBatchPhysicalLocation,
   isClotheslineOccupied,
   isWasherOccupied,
   type ReconcilableBatchMetadata,
@@ -223,8 +224,8 @@ export default function DashboardScreen() {
       setFeedback({
         tone: 'success',
         message: scheduledDate
-          ? `${batchNumber} · ${trimmedLabel || scheduleCategory || 'Tanda'} guardada para el ${scheduledDate.toLocaleDateString()} a las ${formatClockTime(scheduledDate)}.`
-          : `${batchNumber} · ${trimmedLabel || scheduleCategory || 'Intención'} guardada para cuando tengas un buen momento.`,
+          ? `${batchNumber} · ${trimmedLabel || (scheduleCategory ? formatCategoryPlainName(scheduleCategory) : 'Tanda')} guardada para el ${scheduledDate.toLocaleDateString()} a las ${formatClockTime(scheduledDate)}.`
+          : `${batchNumber} · ${trimmedLabel || (scheduleCategory ? formatCategoryPlainName(scheduleCategory) : 'Intención')} guardada para cuando tengas un buen momento.`,
       });
       await fetchState();
     } catch (e) {
@@ -323,12 +324,18 @@ export default function DashboardScreen() {
     typeof lineMeta.dryingStartedAt === 'number'
       ? lineMeta.dryingStartedAt + (lineMeta.estimatedDryingMins ?? 240) * MS_PER_MIN
       : undefined;
+  const linePastEstimate =
+    lineBatch?.status === 'DRYING' &&
+    typeof lineDryFinish === 'number' &&
+    Date.now() >= lineDryFinish;
 
   const lineSlot: ApplianceSlotState = lineBatch
     ? {
         occupied: true,
-        statusLabel: formatBatchStatusLabel(lineBatch.status),
-        tone: lineBatch.status === 'READY_TO_FOLD' ? 'caution' : 'viable',
+        statusLabel: linePastEstimate
+          ? 'Por revisar'
+          : formatBatchStatusLabel(lineBatch.status),
+        tone: lineBatch.status === 'READY_TO_FOLD' || linePastEstimate ? 'caution' : 'viable',
         categoryLabel: `${getBatchCode(lineBatch)} · ${resolveBatchTitle(lineBatch)}`,
         clockLabel:
           lineBatch.status === 'READY_TO_FOLD'
@@ -336,7 +343,9 @@ export default function DashboardScreen() {
             : lineBatch.status === 'SOAKING'
               ? 'En cubeta'
               : lineDryFinish
-                ? `Seca ~${formatClockTime(lineDryFinish)}`
+                ? linePastEstimate
+                  ? `Estimada ~${formatClockTime(lineDryFinish)}`
+                  : `Seca ~${formatClockTime(lineDryFinish)}`
                 : undefined,
         onPress: () => router.push(`/batch/${lineBatch.id}`),
       }
@@ -455,40 +464,97 @@ export default function DashboardScreen() {
 
           {transitOrBufferBatches.map((b: any) => {
             const meta = (b.metadata ?? {}) as WashyBatchMetadata;
-            const inWetBox = b.status === 'WASHING' && meta.location === 'TRANSPORT_BOX_WET';
-            const inDryBox = b.status === 'DRYING' && meta.location === 'TRANSPORT_BOX_DRY';
-            const inBucket = b.status === 'SOAKING' && (meta.soakingLocation === 'BUCKET' || meta.location === 'BUCKET');
-            const bayLabel = inWetBox
-              ? 'Caja húmeda'
-              : inDryBox
-                ? 'Caja seca'
-                : inBucket
-                  ? 'Cubeta'
-                  : 'En el cuarto';
-            const clockLabel = inWetBox
-              ? 'Pendiente de colgar'
-              : inDryBox
-                ? 'Lista para subir'
-                : inBucket
-                  ? 'En remojo'
-                  : 'Lista para doblar';
+            const loc = getBatchPhysicalLocation({
+              status: b.status,
+              metadata: meta,
+            });
+            const bDryFinish =
+              typeof meta.dryingStartedAt === 'number'
+                ? meta.dryingStartedAt + (meta.estimatedDryingMins ?? 240) * MS_PER_MIN
+                : undefined;
+            const bPastDry =
+              b.status === 'DRYING' &&
+              loc === 'CLOTHESLINE' &&
+              typeof bDryFinish === 'number' &&
+              Date.now() >= bDryFinish;
+
+            let bayLabel = 'En curso';
+            let statusLabel = formatBatchStatusLabel(b.status, false, meta.location);
+            let tone: 'alert' | 'caution' | 'viable' | 'neutral' = 'caution';
+            let clockLabel: string | undefined;
+
+            if (b.status === 'WASHING' && loc === 'TRANSPORT_BOX_WET') {
+              bayLabel = 'Caja húmeda';
+              statusLabel = formatBatchStatusLabel(b.status, true, meta.location);
+              tone = 'alert';
+              clockLabel = 'Pendiente de colgar';
+            } else if (b.status === 'WASHING') {
+              bayLabel = 'Lavadora';
+              const needsHang = Boolean(
+                meta.needsHangingAlert ||
+                  typeof meta.machineFinishedAt === 'number' ||
+                  (typeof meta.expectedMachineFinishAt === 'number' &&
+                    Date.now() >= meta.expectedMachineFinishAt)
+              );
+              statusLabel = formatBatchStatusLabel(b.status, needsHang, meta.location);
+              tone = needsHang ? 'alert' : 'viable';
+              clockLabel = needsHang
+                ? 'Pendiente de colgar'
+                : typeof meta.expectedMachineFinishAt === 'number'
+                  ? `Termina ~${formatClockTime(meta.expectedMachineFinishAt)}`
+                  : 'Lavando';
+            } else if (b.status === 'DRYING' && loc === 'TRANSPORT_BOX_DRY') {
+              bayLabel = 'Caja seca';
+              tone = 'caution';
+              clockLabel = 'Lista para subir';
+            } else if (b.status === 'DRYING') {
+              bayLabel = 'Tendedero';
+              statusLabel = bPastDry ? 'Por revisar' : formatBatchStatusLabel(b.status, false, meta.location);
+              tone = bPastDry ? 'caution' : 'viable';
+              clockLabel = bDryFinish
+                ? bPastDry
+                  ? `Estimada ~${formatClockTime(bDryFinish)}`
+                  : `Seca ~${formatClockTime(bDryFinish)}`
+                : 'Secándose';
+            } else if (b.status === 'SOAKING' && loc === 'BUCKET') {
+              bayLabel = 'Cubeta';
+              tone = 'caution';
+              clockLabel = 'En remojo';
+            } else if (b.status === 'SOAKING') {
+              bayLabel = 'Lavadora';
+              tone = 'caution';
+              clockLabel = 'En remojo';
+            } else if (b.status === 'READY_TO_FOLD') {
+              bayLabel = 'En el cuarto';
+              tone = 'caution';
+              clockLabel = 'Lista para doblar';
+            }
+
+            const iconColor =
+              tone === 'alert'
+                ? colors.statusAlertInk
+                : tone === 'viable'
+                  ? colors.statusViableInk
+                  : colors.statusCautionInk;
+
             return (
               <ActiveWipCard
                 key={b.id}
                 occupied
                 bayLabel={bayLabel}
-                statusLabel={formatBatchStatusLabel(b.status, inWetBox, meta.location)}
-                tone={inWetBox ? 'alert' : 'caution'}
+                statusLabel={statusLabel}
+                tone={tone}
                 categoryLabel={`${getBatchCode(b)} · ${resolveBatchTitle(b)}`}
                 clockLabel={clockLabel}
                 icon={
                   <Box
                     size={iconTokens.md}
-                    color={inWetBox ? colors.statusAlertInk : colors.statusCautionInk}
+                    color={iconColor}
                     strokeWidth={iconTokens.strokeWidth}
                   />
                 }
                 onPress={() => router.push(`/batch/${b.id}`)}
+                style={styles.stackedCard}
               />
             );
           })}
@@ -889,6 +955,9 @@ const styles = StyleSheet.create({
   loadingWrap: {
     paddingVertical: spacing.xxxl,
     alignItems: 'center',
+  },
+  stackedCard: {
+    flex: 0,
   },
   actions: {
     gap: spacing.md,
