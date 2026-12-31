@@ -541,6 +541,7 @@ export default function DashboardScreen() {
               <ActiveWipCard
                 key={b.id}
                 occupied
+                stacked
                 bayLabel={bayLabel}
                 statusLabel={statusLabel}
                 tone={tone}
@@ -554,7 +555,6 @@ export default function DashboardScreen() {
                   />
                 }
                 onPress={() => router.push(`/batch/${b.id}`)}
-                style={styles.stackedCard}
               />
             );
           })}
@@ -955,9 +955,6 @@ const styles = StyleSheet.create({
   loadingWrap: {
     paddingVertical: spacing.xxxl,
     alignItems: 'center',
-  },
-  stackedCard: {
-    flex: 0,
   },
   actions: {
     gap: spacing.md,

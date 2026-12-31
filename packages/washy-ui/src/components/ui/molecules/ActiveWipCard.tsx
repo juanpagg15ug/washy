@@ -12,6 +12,7 @@ export interface ActiveWipCardProps {
   categoryLabel?: string;
   clockLabel?: string;
   occupied: boolean;
+  stacked?: boolean;
   icon: React.ReactNode;
   onPress?: () => void;
   style?: ViewStyle;
@@ -32,6 +33,7 @@ export function ActiveWipCard({
   categoryLabel,
   clockLabel,
   occupied,
+  stacked = false,
   icon,
   onPress,
   style,
@@ -87,6 +89,7 @@ export function ActiveWipCard({
         accessibilityHint="Abre esta tanda para ver el siguiente paso"
         style={({ pressed }) => [
           styles.card,
+          !stacked && styles.cardInRail,
           {
             minHeight: layout.hitboxMin * 2.5,
             backgroundColor: pressed ? colors.surfaceElevated : colors.surface,
@@ -104,6 +107,7 @@ export function ActiveWipCard({
     <View
       style={[
         styles.card,
+        !stacked && styles.cardInRail,
         {
           minHeight: occupied ? layout.hitboxMin * 2.5 : layout.hitboxMin * 2,
           backgroundColor: colors.surface,
@@ -119,11 +123,13 @@ export function ActiveWipCard({
 
 const styles = StyleSheet.create({
   card: {
-    flex: 1,
     borderRadius: radius.lg,
     borderWidth: 1,
     padding: spacing.lg,
     gap: spacing.md,
+  },
+  cardInRail: {
+    flex: 1,
   },
   topRow: {
     flexDirection: 'row',
