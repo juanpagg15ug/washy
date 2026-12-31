@@ -34,7 +34,7 @@ test('anti-avoidance: HANGING persiste al volver al inicio y tras recargar', asy
 
   await page.goto('/batch/b-wash-1');
   await page.getByRole('button', { name: 'La lavadora ya terminó' }).click();
-  await expect(page.getByText('Ropa lista dentro del tambor')).toBeVisible();
+  await expect(page.getByText('Ropa lista según la hora estimada')).toBeVisible();
   await page.getByRole('button', { name: 'Aún no puedo colgar (volver al inicio)' }).click();
 
   await expect(page.getByText('Por colgar')).toBeVisible();
@@ -42,7 +42,7 @@ test('anti-avoidance: HANGING persiste al volver al inicio y tras recargar', asy
 
   await page.reload();
   await page.getByRole('button', { name: 'Ir a colgar la ropa lista' }).click();
-  await expect(page.getByText('Ropa lista dentro del tambor')).toBeVisible();
+  await expect(page.getByText('Ropa lista según la hora estimada')).toBeVisible();
 });
 
 test('rescate SOS 15 min (> 3 h húmeda) reinicia WASHING y limpia machineFinishedAt', async ({ page }) => {
@@ -89,7 +89,9 @@ test('mutex cubeta mantiene Lavadora libre; lavadora ocupada y WIP=2 bloquean', 
   });
   await page.goto('/');
   await expect(page.getByText('1 de 2 en uso')).toBeVisible();
-  await expect(page.getByText('Libre', { exact: true })).toBeVisible();
+  // Tanto Lavadora como Tendedero están libres; la tanda en cubeta vive en su propia tarjeta
+  await expect(page.getByText('Libre', { exact: true })).toHaveCount(2);
+  await expect(page.getByText('Cubeta', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Iniciar lavado' })).toBeVisible();
 
   // Caso B: Remojo en lavadora => bloquea /batch/new y /dictionary
@@ -106,7 +108,7 @@ test('mutex cubeta mantiene Lavadora libre; lavadora ocupada y WIP=2 bloquean', 
   });
   await page.goto('/batch/new');
   await expect(page).toHaveURL(/\/$/);
-  await expect(page.getByText(/Tus espacios están en uso ahora/)).toBeVisible();
+  await expect(page.getByText(/Ya tienes 2 tandas en curso/)).toBeVisible();
 
   await page.goto('/dictionary');
   await page.getByRole('textbox', { name: 'Buscar prenda o tela' }).fill('lona');

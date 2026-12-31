@@ -134,15 +134,29 @@ test('ritual completo desde nueva tanda hasta el cierre', async ({ page }) => {
   await audit(page, 'remojo');
   await page.getByRole('button', { name: 'Ya encendí la lavadora' }).click();
 
+  await expect(page.getByText('Carga la lavadora y enciéndela', { exact: true })).toBeVisible();
+  await audit(page, 'cargar-lavadora');
+  await page.getByRole('button', { name: 'Volver', exact: true }).click();
+
+  await expect(page.getByText('Lleva la ropa a la lavadora', { exact: true })).toBeVisible();
+  await audit(page, 'transporte-lavadora');
+  await page.getByRole('button', { name: 'Cambiar categoría' }).click();
+
   await expect(page.getByText('¿Qué vas a meter hoy?', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '¿Tienes dudas con una prenda?' }).click();
   await page.getByRole('button', { name: 'Usar opción segura (agua fría, 20 min)' }).click();
+
+  await expect(page.getByText('Lleva la ropa a la lavadora', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Ya estoy frente a la lavadora' }).click();
+
+  await expect(page.getByText('Carga la lavadora y enciéndela', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Ya encendí la lavadora' }).click();
 
   await expect(page.getByText('Lavadora en marcha', { exact: true }).first()).toBeVisible();
   await audit(page, 'lavado');
   await page.getByRole('button', { name: 'La lavadora ya terminó' }).click();
 
-  await expect(page.getByText('Ropa lista dentro del tambor', { exact: true })).toBeVisible();
+  await expect(page.getByText('Ropa lista según la hora estimada', { exact: true })).toBeVisible();
   await audit(page, 'colgado');
   await page.getByRole('button', { name: 'Ya colgué toda la tanda' }).click();
 
