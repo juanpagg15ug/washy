@@ -94,6 +94,15 @@ _Producción (`https://washy.juanpagilg.site`, PostgreSQL privado en Railway + G
   - Cuando esté activa, añadir ubicación `DRYER` como alternativa a `CLOTHESLINE` con su propio reloj absoluto y liberación de lavadora al transferir.
   - Mantener el *happy path* de tendedero intacto y sin ramas innecesarias.
 
+#### `BL-MACHINE-001` — Perfiles de lavadora opcionales (ej. lavadora propia vs. otra)
+- **Estado:** `PENDIENTE`
+- **Ventana objetivo:** `2027-06-01 .. 2027-06-30`
+- **Dependencias:** Ninguna (`estimateWashDurationMins` en `washy-core` ya filtra por `machineId`, usando `'default'` sin añadir fricción al *happy path*)
+- **Módulos:** `packages/washy-ui/app/settings.tsx`, `packages/washy-ui/app/batch/[id].tsx`, `packages/washy-core/src/rules/throughputStats.ts`
+- **Criterios de aceptación:**
+  - Permitir registrar opcionalmente más de una lavadora (ej. *"Lavadora propia (vieja)"* y *"Lavadora de mi hermano (nueva)"*) sin mostrar selector si solo existe 1.
+  - Cada máquina conserva su propio histórico P75 sin contaminar la estimación de las demás.
+
 ---
 
 ## Sección C · Descartado (YAGNI) y Diferido
